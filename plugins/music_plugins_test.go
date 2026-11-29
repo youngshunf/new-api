@@ -34,7 +34,15 @@ var invalidMusicRequests = map[string]string{
 	"instrumental with lyrics":  `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","lyrics":"l"}`,
 	"song without lyrics":       `{"model":"suno-v6","mode":"lyrics_to_song","prompt":"p"}`,
 	"duration is not a integer": `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":"60"}`,
+	// 厂商 V6 只收 10 到 360 秒。
+	"duration below range": `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":9}`,
+	"duration above range": `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":361}`,
+	"duration zero":        `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":0}`,
+	"duration negative":    `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":-1}`,
 }
+
+// 区间两端必须放行；不带时长的放行用例在各测试的正常路径里。
+var boundaryMusicDurations = []string{"10", "360"}
 
 func loadMusicPlugin(t *testing.T) (*jsplugin.LoadedPlugin, *jsplugin.Registry) {
 	t.Helper()
@@ -103,6 +111,11 @@ func TestMusicKieSunoNativeSubmit(t *testing.T) {
 		_, err = decode(body)
 		assert.Error(t, err, name)
 	}
+	for _, seconds := range boundaryMusicDurations {
+		value, err = decode(`{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":` + seconds + `}`)
+		require.NoError(t, err, seconds)
+		assert.Equal(t, musicJSON(t, `{"kind":"submit","model":"suno-v6","requestBody":{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":`+seconds+`}}`), musicJSON(t, value), seconds)
+	}
 	_, err = decode(`{"mode":"text_to_instrumental","prompt":"p"}`)
 	assert.Error(t, err, "missing model")
 
@@ -147,6 +160,12 @@ func TestMusicKieSunoSubmitRequest(t *testing.T) {
 	for name, body := range invalidMusicRequests {
 		_, err := call(musicJSON(t, body))
 		assert.Error(t, err, name)
+	}
+	for _, seconds := range boundaryMusicDurations {
+		assert.Equal(t, descriptor(map[string]any{
+			"custom_mode": true, "instrumental": true, "model": "V6", "title": "p", "style": "p",
+			"duration": musicJSON(t, seconds),
+		}), build(map[string]any{"mode": "text_to_instrumental", "prompt": "p", "duration_seconds": musicJSON(t, seconds)}), seconds)
 	}
 }
 

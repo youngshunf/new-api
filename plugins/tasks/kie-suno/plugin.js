@@ -58,9 +58,13 @@ function musicRequest(body) {
   } else if (body.lyrics !== undefined && body.lyrics !== null) {
     throw new Error("lyrics is only allowed for lyrics_to_song");
   }
-  if (body.duration_seconds !== undefined && body.duration_seconds !== null) {
-    if (!Number.isInteger(body.duration_seconds)) throw new Error("duration_seconds must be an integer");
-    request.duration_seconds = body.duration_seconds;
+  // 厂商 V6 只收 10 到 360 秒。放到厂商侧才拒的话任务已经建了，节点还会当成描述或歌词有问题。
+  const seconds = body.duration_seconds;
+  if (seconds !== undefined && seconds !== null) {
+    if (!Number.isInteger(seconds) || seconds < 10 || seconds > 360) {
+      throw new Error("duration_seconds must be an integer from 10 to 360");
+    }
+    request.duration_seconds = seconds;
   }
   return request;
 }
