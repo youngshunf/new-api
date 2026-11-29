@@ -659,6 +659,48 @@ func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}, 3))
 }
 
+// A vendor without idempotency would take a replayed submission as a second
+// order, so only a 429, which it did not accept, may move to another channel.
+func TestTaskRetryReplaySafeSubmit(t *testing.T) {
+	safe, unsafeReplay := true, false
+	decide := func(plugin *pluginruntime.LoadedPlugin, taskErr *dto.TaskError, retryTimes int) service.PolicyDecision {
+		c := taskSubmissionTestContext()
+		if plugin != nil {
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+		}
+		return decideTaskRetry(c, taskErr, retryTimes)
+	}
+	for _, tc := range []struct {
+		name       string
+		taskErr    *dto.TaskError
+		retryTimes int
+		retried    bool // by an unsafe plugin
+	}{
+		{name: "vendor 500", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 500}, retryTimes: 2},
+		{name: "transport error", taskErr: &dto.TaskError{Code: "do_request_failed", StatusCode: 500}, retryTimes: 2},
+		{name: "bad gateway", taskErr: &dto.TaskError{Code: "plugin_submit_response_invalid", StatusCode: 502, LocalError: true}, retryTimes: 2},
+		{name: "unavailable", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 503}, retryTimes: 2},
+		{name: "gateway timeout", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 504}, retryTimes: 2},
+		{name: "redirect", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 307}, retryTimes: 2},
+		{name: "vendor 403", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 403}, retryTimes: 2},
+		{name: "vendor 400", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 400}, retryTimes: 2},
+		{name: "rate limited", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 429}, retryTimes: 2, retried: true},
+		{name: "rate limited without budget", taskErr: &dto.TaskError{Code: "fail_to_fetch_task", StatusCode: 429}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline := decide(nil, tc.taskErr, tc.retryTimes)
+			assert.Equal(t, baseline, decide(&pluginruntime.LoadedPlugin{}, tc.taskErr, tc.retryTimes), "omitted")
+			assert.Equal(t, baseline, decide(&pluginruntime.LoadedPlugin{Meta: pluginruntime.Meta{ReplaySafeSubmit: &safe}}, tc.taskErr, tc.retryTimes), "true")
+			got := decide(&pluginruntime.LoadedPlugin{Meta: pluginruntime.Meta{ReplaySafeSubmit: &unsafeReplay}}, tc.taskErr, tc.retryTimes)
+			if tc.retried {
+				assert.Equal(t, "retry", got.Action)
+				return
+			}
+			assert.Equal(t, "stop", got.Action)
+		})
+	}
+}
+
 // Local task rejections carry a message but no cause; the response and the
 // decision record must still be produced.
 func TestRespondTaskSubmissionErrorWithoutCause(t *testing.T) {

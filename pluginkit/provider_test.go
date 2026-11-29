@@ -84,7 +84,7 @@ func TestPluginWithoutTaskPartRejectsTaskFields(t *testing.T) {
 	for part, plugin := range parts {
 		for _, field := range []string{
 			`routes: []`, `protocols: []`, `fetchMode: "per_task"`, `submitResponseTypes: ["json"]`, `usageSchema: {}`,
-			`usageExamples: []`, `usageProfiles: []`, `auth: "api_key"`, `channelTypes: [1999]`, `upstreams: ["vendor"]`,
+			`usageExamples: []`, `usageProfiles: []`, `auth: "api_key"`, `channelTypes: [1999]`, `upstreams: ["vendor"]`, `replaySafeSubmit: false`,
 		} {
 			t.Run(part+" "+field, func(t *testing.T) {
 				_, err := CompilePlugin(`export const meta = {`+providerMeta+plugin.meta+`, `+field+`};`+plugin.exports, Options{})

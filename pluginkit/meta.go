@@ -116,6 +116,9 @@ type Meta struct {
 	ChannelConfig *ConfigSchema `json:"channelConfig,omitempty"`
 	// KeyHint is the hint and example of the channel key field.
 	KeyHint LocalizedText `json:"keyHint,omitempty"`
+	// ReplaySafeSubmit false says a repeated submission is a second order at the
+	// vendor, so the host replays one only after a 429. Absent means true.
+	ReplaySafeSubmit *bool `json:"replaySafeSubmit,omitempty"`
 	// Optional lets a request skip an instance of the plugin that fails at a
 	// stage; without it the failure stops the request.
 	Optional bool `json:"optional,omitempty"`
@@ -131,6 +134,11 @@ type Meta struct {
 	// transformHooks are the stage hooks the plugin exports, in
 	// TransformStages order, then ReportHook. CompilePlugin sets them.
 	transformHooks []string
+}
+
+// SubmitReplaySafe reports whether a failed submission may be sent again.
+func (m Meta) SubmitReplaySafe() bool {
+	return m.ReplaySafeSubmit == nil || *m.ReplaySafeSubmit
 }
 
 // ProviderConverter is the relay converter whose request and response the
@@ -770,7 +778,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 }
 
 // taskOnlyMetaFields are the manifest fields only a task part reads.
-var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "auth", "channelTypes", "upstreams"}
+var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "auth", "channelTypes", "upstreams", "replaySafeSubmit"}
 
 // ProviderHooks are the optional credential, relay and channel exports of a
 // plugin.
@@ -935,7 +943,7 @@ var metaFields = []string{
 	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
 	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
 	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "auth", "relay", "configSchema", "optional",
-	"scope", "samples", "channelConfig", "keyHint",
+	"scope", "samples", "channelConfig", "keyHint", "replaySafeSubmit",
 }
 
 // removedMetaFields are former meta fields, rejected with an error that names
@@ -1094,6 +1102,13 @@ func decodeMeta(value any) (Meta, error) {
 		if err != nil {
 			return Meta{}, err
 		}
+	}
+	if value, exists := object["replaySafeSubmit"]; exists {
+		replaySafe, ok := value.(bool)
+		if !ok {
+			return Meta{}, fmt.Errorf("plugin meta replaySafeSubmit must be a boolean")
+		}
+		meta.ReplaySafeSubmit = &replaySafe
 	}
 	if value, exists := object["optional"]; exists {
 		if meta.Optional, ok = value.(bool); !ok {
