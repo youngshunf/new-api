@@ -593,6 +593,37 @@ func TestPluginDisplayMetadata(t *testing.T) {
 	}
 }
 
+// replaySafeSubmit defaults to true, so only a plugin that says its vendor has no
+// idempotency changes how the host retries a submission.
+func TestMetaReplaySafeSubmit(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		safe         bool
+		invalid      bool
+	}{
+		{name: "omitted", safe: true},
+		{name: "true", fields: `replaySafeSubmit: true,`, safe: true},
+		{name: "false", fields: `replaySafeSubmit: false,`},
+		{name: "string", fields: `replaySafeSubmit: "false",`, invalid: true},
+		{name: "null", fields: `replaySafeSubmit: null,`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loaded, err := CompilePlugin(routingTestPluginSource("replay", 0, `["model"]`, tc.fields, ""), Options{})
+			if tc.invalid {
+				require.ErrorContains(t, err, "replaySafeSubmit must be a boolean")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.safe, loaded.Meta.SubmitReplaySafe())
+			encoded, err := marshalJSON(loaded.Meta.Clone())
+			require.NoError(t, err)
+			var decoded Meta
+			require.NoError(t, unmarshalJSON(encoded, &decoded))
+			assert.Equal(t, tc.safe, decoded.SubmitReplaySafe())
+		})
+	}
+}
+
 func TestRegistryRejectsInvalidUsageProfiles(t *testing.T) {
 	for _, tc := range []struct {
 		name, profiles, errorText string

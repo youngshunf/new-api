@@ -1640,6 +1640,14 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 		// routes.
 		sanitized.Code, sanitized.Message, sanitized.Retryable = taskErr.Code, taskErr.Message, false
 	}
+	// The gateway's own quota and model verdicts keep their codes: by status
+	// alone they would read as "permission denied" or "task not found".
+	switch types.ErrorCode(taskErr.Code) {
+	case types.ErrorCodeInsufficientUserQuota, types.ErrorCodePreConsumeTokenQuotaFailed,
+		types.ErrorCodeModelNotFound, types.ErrorCodeGetChannelFailed, types.ErrorCodeModelPriceError,
+		"model_mapping_failed":
+		sanitized.Code = taskErr.Code
+	}
 	requestID := c.GetString(common.RequestIdKey)
 	hasRenderer, err := pinned.Plugin.Engine.HasCallablePath(c.Request.Context(), "native", "error")
 	requestValue, exists := c.Get(pluginruntime.ContextKeyRouteRequest)

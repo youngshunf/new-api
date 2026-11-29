@@ -1065,6 +1065,9 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int) service.PolicyDecision {
 	stop := service.PolicyDecision{Action: "stop", Source: "system"}
 	retry := service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
+	// The plugin that made this attempt: channel selection re-pins it.
+	pinnedValue, _ := c.Get(pluginruntime.ContextKeyPinnedPlugin)
+	pinned, _ := pinnedValue.(pluginruntime.PinnedPlugin)
 	switch {
 	case taskErr == nil:
 		stop.Reason = "request_completed"
@@ -1081,6 +1084,9 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
 	case service.GetChannelConstraints(c).SuppressesRetry():
 		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
+	case pinned.Plugin != nil && !pinned.Plugin.Meta.SubmitReplaySafe() && taskErr.StatusCode != http.StatusTooManyRequests:
+		// The vendor may already hold the order this attempt sent.
+		stop.Reason, stop.Source = "system_retry_exclusion", "plugin"
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
 		return retry
 	case taskErr.StatusCode/100 == 5:
