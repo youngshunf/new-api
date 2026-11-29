@@ -26,6 +26,16 @@ const (
 	kieRecordRejected = `{"code":200,"msg":"success","data":{"taskId":"t1","state":"fail","failCode":"400","failMsg":"Your tags contain artist name taylor swift","response":{"code":400,"msg":"Your tags contain artist name taylor swift"}}}`
 )
 
+// 原生路由与通用入口 POST /v1/tasks/kie-suno 须拒掉同一批请求；后者把原始请求体直接交给 buildSubmitRequest。
+var invalidMusicRequests = map[string]string{
+	"lyrics without a mode":     `{"model":"suno-v6","prompt":"p","lyrics":"l"}`,
+	"unknown mode":              `{"model":"suno-v6","mode":"text_to_song","prompt":"p"}`,
+	"blank prompt":              `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"  "}`,
+	"instrumental with lyrics":  `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","lyrics":"l"}`,
+	"song without lyrics":       `{"model":"suno-v6","mode":"lyrics_to_song","prompt":"p"}`,
+	"duration is not a integer": `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":"60"}`,
+}
+
 func loadMusicPlugin(t *testing.T) (*jsplugin.LoadedPlugin, *jsplugin.Registry) {
 	t.Helper()
 	source, err := builtinplugins.Source("kie-suno")
@@ -89,17 +99,12 @@ func TestMusicKieSunoNativeSubmit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, musicJSON(t, `{"kind":"submit","model":"suno-v6","requestBody":{"model":"suno-v6","mode":"text_to_instrumental","prompt":"calm piano"}}`), musicJSON(t, value))
 
-	for name, body := range map[string]string{
-		"missing model":             `{"mode":"text_to_instrumental","prompt":"p"}`,
-		"unknown mode":              `{"model":"suno-v6","mode":"text_to_song","prompt":"p"}`,
-		"blank prompt":              `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"  "}`,
-		"instrumental with lyrics":  `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","lyrics":"l"}`,
-		"song without lyrics":       `{"model":"suno-v6","mode":"lyrics_to_song","prompt":"p"}`,
-		"duration is not a integer": `{"model":"suno-v6","mode":"text_to_instrumental","prompt":"p","duration_seconds":"60"}`,
-	} {
+	for name, body := range invalidMusicRequests {
 		_, err = decode(body)
 		assert.Error(t, err, name)
 	}
+	_, err = decode(`{"mode":"text_to_instrumental","prompt":"p"}`)
+	assert.Error(t, err, "missing model")
 
 	rendered, err := plugin.Engine.CallMember(t.Context(), "native", "musicSubmitted", map[string]any{}, map[string]any{"task_id": "task_public", "status": "NOT_START"})
 	require.NoError(t, err)
@@ -108,10 +113,13 @@ func TestMusicKieSunoNativeSubmit(t *testing.T) {
 
 func TestMusicKieSunoSubmitRequest(t *testing.T) {
 	plugin, _ := loadMusicPlugin(t)
-	build := func(requestBody map[string]any) any {
-		value, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+	call := func(requestBody any) (any, error) {
+		return plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
 			"baseUrl": "https://api.kie.ai", "apiKey": "kie-key", "model": "suno-v6", "upstreamModel": "suno-v6", "requestBody": requestBody,
 		})
+	}
+	build := func(requestBody map[string]any) any {
+		value, err := call(requestBody)
 		require.NoError(t, err)
 		return musicJSON(t, value)
 	}
@@ -128,12 +136,18 @@ func TestMusicKieSunoSubmitRequest(t *testing.T) {
 	prompt := title + "尾声"
 	assert.Equal(t, descriptor(map[string]any{
 		"custom_mode": true, "instrumental": true, "model": "V6", "title": title, "style": prompt,
-	}), build(map[string]any{"mode": "text_to_instrumental", "prompt": prompt, "lyrics": "ignored"}))
+	}), build(map[string]any{"mode": "text_to_instrumental", "prompt": prompt}))
 
 	assert.Equal(t, descriptor(map[string]any{
 		"custom_mode": true, "instrumental": false, "model": "V6", "title": "warm pop", "style": "warm pop",
 		"lyrics": "[verse]\nhello", "duration": 180,
-	}), build(map[string]any{"mode": "lyrics_to_song", "prompt": "warm pop", "lyrics": "[verse]\nhello", "duration_seconds": 180}))
+	}), build(map[string]any{"model": "suno-v6", "mode": "lyrics_to_song", "prompt": " warm pop ", "lyrics": "[verse]\nhello", "duration_seconds": 180, "callBackUrl": "https://hook.example"}))
+
+	// 宿主在预扣费之前调用本钩子，这里抛错即零扣费。
+	for name, body := range invalidMusicRequests {
+		_, err := call(musicJSON(t, body))
+		assert.Error(t, err, name)
+	}
 }
 
 func TestMusicKieSunoSubmitResponse(t *testing.T) {
@@ -151,13 +165,15 @@ func TestMusicKieSunoSubmitResponse(t *testing.T) {
 	assert.Nil(t, accepted.Immediate)
 
 	for name, tc := range map[string]struct{ body, reason string }{
-		"input rejected":  {kieDurationError, "input_rejected: duration must be between 10 and 360 seconds"},
-		"vendor key":      {`{"code":401,"msg":"You do not have access permissions"}`, "You do not have access permissions"},
-		"vendor arrears":  {`{"code":402,"msg":"Insufficient credits"}`, "Insufficient credits"},
-		"vendor limit":    {`{"code":429,"msg":"Call frequency too high"}`, "Call frequency too high"},
-		"vendor fault":    {`{"code":500,"msg":""}`, "music generation failed with vendor code 500"},
-		"missing task id": {`{"code":200,"msg":"success","data":null}`, "music generation returned no task id"},
-		"not JSON":        {`"<html>maintenance</html>"`, "music generation failed without a vendor code"},
+		"input rejected": {kieDurationError, "input_rejected: duration must be between 10 and 360 seconds"},
+		// 失败原因会展示给调用方：厂商账户的话不能读成用户自己的余额或权限问题。
+		"vendor key":            {`{"code":401,"msg":"You do not have access permissions"}`, "music provider is unavailable (vendor code 401)"},
+		"vendor arrears":        {`{"code":402,"msg":"Insufficient credits"}`, "music provider is unavailable (vendor code 402)"},
+		"vendor limit":          {`{"code":429,"msg":"Call frequency too high"}`, "music provider is unavailable (vendor code 429)"},
+		"vendor fault":          {`{"code":500,"msg":""}`, "music provider is unavailable (vendor code 500)"},
+		"input rejected, quiet": {`{"code":422}`, "input_rejected: the request was rejected"},
+		"missing task id":       {`{"code":200,"msg":"success","data":null}`, "music generation returned no task id"},
+		"not JSON":              {`"<html>maintenance</html>"`, "music provider is unavailable"},
 	} {
 		result := submit(tc.body)
 		assert.Equal(t, "task_public", result.TaskID, name)
@@ -182,10 +198,11 @@ func TestMusicKieSunoPollResults(t *testing.T) {
 		"success without audio": {`{"code":200,"data":{"state":"success","response":{"data":[{"audio_url":""}]}}}`, "UNKNOWN", ""},
 		"input rejected":        {kieRecordRejected, "FAILURE", "input_rejected: Your tags contain artist name taylor swift"},
 		"other failure":         {`{"code":200,"data":{"state":"fail","failCode":"500","failMsg":"Internal error"}}`, "FAILURE", "Internal error"},
-		"unknown state":         {state("paused"), "UNKNOWN", ""},
-		"query error":           {kieUnknownTask, "UNKNOWN", ""},
-		"query error with data": {`{"code":500,"data":{"state":"success"}}`, "UNKNOWN", ""},
-		"not JSON":              {`"<html></html>"`, "UNKNOWN", ""},
+		"unknown state":         {state("paused"), "UNKNOWN", "unrecognized task state"},
+		"query error":           {kieUnknownTask, "UNKNOWN", "music provider is unavailable (vendor code 422)"},
+		"query account error":   {`{"code":402,"msg":"Insufficient credits"}`, "UNKNOWN", "music provider is unavailable (vendor code 402)"},
+		"query error with data": {`{"code":500,"data":{"state":"success"}}`, "UNKNOWN", "music provider is unavailable (vendor code 500)"},
+		"not JSON":              {`"<html></html>"`, "UNKNOWN", "music provider is unavailable"},
 	} {
 		result, err := plugin.CallParseTaskResult(t.Context(), map[string]any{"taskId": "t1"}, musicJSON(t, tc.body), map[string]any{"status": 200})
 		require.NoError(t, err, name)

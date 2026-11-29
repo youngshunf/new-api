@@ -44,8 +44,29 @@ function jsonBody(ctx) {
   return body;
 }
 
+// 建单字段的唯一校验。原生路由经 decoder 用它；通用入口 POST /v1/tasks/{key} 把原始请求体
+// 直接交给 buildSubmitRequest。宿主在预扣费之前调用两者，抛错即零扣费。
+function musicRequest(body) {
+  if (!MODES.includes(body.mode)) throw new Error("mode must be text_to_instrumental or lyrics_to_song");
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+  if (!prompt) throw new Error("prompt is required");
+  const request = { mode: body.mode, prompt: prompt };
+  // 不支持的组合明确拒绝，不悄悄丢掉歌词。
+  if (body.mode === "lyrics_to_song") {
+    if (!trimmed(body.lyrics)) throw new Error("lyrics is required for lyrics_to_song");
+    request.lyrics = String(body.lyrics);
+  } else if (body.lyrics !== undefined && body.lyrics !== null) {
+    throw new Error("lyrics is only allowed for lyrics_to_song");
+  }
+  if (body.duration_seconds !== undefined && body.duration_seconds !== null) {
+    if (!Number.isInteger(body.duration_seconds)) throw new Error("duration_seconds must be an integer");
+    request.duration_seconds = body.duration_seconds;
+  }
+  return request;
+}
+
 export function buildSubmitRequest(ctx) {
-  const request = ctx.requestBody || {};
+  const request = musicRequest(ctx.requestBody || {});
   const song = request.mode === "lyrics_to_song";
   const input = {
     // 非自定义模式不收时长，恒用自定义模式。
@@ -66,6 +87,12 @@ export function buildSubmitRequest(ctx) {
   };
 }
 
+// 厂商业务错误的 msg 讲的是平台与厂商之间的账户（密钥、余额、限流），而失败原因会展示给
+// 调用方，容易读成他自己的余额或权限问题：固定成一句，只留错误码。
+function providerUnavailable(code) {
+  return "music provider is unavailable" + (Number.isInteger(code) ? " (vendor code " + code + ")" : "");
+}
+
 export function parseSubmitResponse(ctx, resp) {
   const body = resp.body && typeof resp.body === "object" ? resp.body : {};
   const taskId = trimmed(body.data && body.data.taskId);
@@ -74,10 +101,9 @@ export function parseSubmitResponse(ctx, resp) {
   // taskId 不能省，宿主对空 taskId 一律判应答无效。
   let reason;
   if (body.code === 200) reason = "music generation returned no task id";
-  else if (trimmed(body.msg)) reason = trimmed(body.msg);
-  else if (body.code === undefined) reason = "music generation failed without a vendor code";
-  else reason = "music generation failed with vendor code " + body.code;
-  if (body.code === 422) reason = "input_rejected: " + reason;
+  // 只有输入错误带厂商原文，调用方要据此改歌词或描述。
+  else if (body.code === 422) reason = "input_rejected: " + (trimmed(body.msg) || "the request was rejected");
+  else reason = providerUnavailable(body.code);
   return { taskId: ctx.publicTaskId, immediate: { status: "FAILURE", reason: reason } };
 }
 
@@ -126,7 +152,8 @@ export function parseTaskResult(ctx, body) {
       return { status: "FAILURE", reason: String(record.failCode) === "400" ? "input_rejected: " + reason : reason };
     }
     default:
-      return { status: "UNKNOWN", reason: trimmed(body && body.msg) || "unrecognized task state" };
+      if (body && body.code === 200) return { status: "UNKNOWN", reason: "unrecognized task state" };
+      return { status: "UNKNOWN", reason: providerUnavailable(body && body.code) };
   }
 }
 
@@ -159,22 +186,7 @@ function submitMusic(ctx) {
   // 模型归属由宿主按 meta.models 与渠道别名核对；这里按名字判断会拒掉别名。
   const model = trimmed(body.model);
   if (!model) throw new Error("model is required");
-  if (!MODES.includes(body.mode)) throw new Error("mode must be text_to_instrumental or lyrics_to_song");
-  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-  if (!prompt) throw new Error("prompt is required");
-  const requestBody = { model: model, mode: body.mode, prompt: prompt };
-  // 不支持的组合明确拒绝，不悄悄丢掉歌词。
-  if (body.mode === "lyrics_to_song") {
-    if (!trimmed(body.lyrics)) throw new Error("lyrics is required for lyrics_to_song");
-    requestBody.lyrics = String(body.lyrics);
-  } else if (body.lyrics !== undefined && body.lyrics !== null) {
-    throw new Error("lyrics is only allowed for lyrics_to_song");
-  }
-  if (body.duration_seconds !== undefined && body.duration_seconds !== null) {
-    if (!Number.isInteger(body.duration_seconds)) throw new Error("duration_seconds must be an integer");
-    requestBody.duration_seconds = body.duration_seconds;
-  }
-  return { kind: "submit", model: model, requestBody: requestBody };
+  return { kind: "submit", model: model, requestBody: Object.assign({ model: model }, musicRequest(body)) };
 }
 
 // 厂商答非 2xx 时 error.message 是它的原始正文。密钥、欠费、资源包用尽是平台与厂商之间的事，
