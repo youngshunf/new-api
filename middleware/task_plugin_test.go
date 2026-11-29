@@ -1486,6 +1486,44 @@ export const native = {error: function(ctx, error) {
 	assert.NotContains(t, recorder.Body.String(), "password")
 }
 
+// Clients of a plugin route tell an exhausted quota from an unavailable model by
+// these gateway codes, which the status-based classes would erase.
+func TestRespondTaskPluginErrorKeepsHostErrorCodes(t *testing.T) {
+	plugin := compileTaskRoutePlugin(t, genericTaskPluginSource+`
+export const native = {error: function(ctx, error) { return {code: error.code, message: error.message}; }};
+`)
+	for _, testCase := range []struct {
+		code        string
+		status      int
+		wantCode    string
+		wantMessage string
+	}{
+		{code: "insufficient_user_quota", status: http.StatusForbidden, wantCode: "insufficient_user_quota", wantMessage: "detail"},
+		{code: "pre_consume_token_quota_failed", status: http.StatusForbidden, wantCode: "pre_consume_token_quota_failed", wantMessage: "detail"},
+		{code: "model_not_found", status: http.StatusNotFound, wantCode: "model_not_found", wantMessage: "detail"},
+		{code: "get_channel_failed", status: http.StatusServiceUnavailable, wantCode: "get_channel_failed", wantMessage: "Task request failed"},
+		{code: "model_price_error", status: http.StatusBadRequest, wantCode: "model_price_error", wantMessage: "detail"},
+		{code: "model_mapping_failed", status: http.StatusInternalServerError, wantCode: "model_mapping_failed", wantMessage: "Task request failed"},
+		{code: "fail_to_fetch_task", status: http.StatusForbidden, wantCode: "permission_denied", wantMessage: "detail"},
+	} {
+		t.Run(testCase.code, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/vendor/failure", nil)
+			c.Set(jsplugin.ContextKeyPinnedRoute, jsplugin.PinnedRoute{Plugin: plugin})
+			c.Set(jsplugin.ContextKeyRouteRequest, jsplugin.RouteRequestContext{
+				Path: "/vendor/failure", Method: http.MethodPost,
+				Params: map[string]string{}, Query: map[string][]string{},
+			})
+
+			require.True(t, RespondTaskPluginError(c, &dto.TaskError{Code: testCase.code, Message: "detail", StatusCode: testCase.status}))
+
+			assert.Equal(t, testCase.status, recorder.Code)
+			assert.JSONEq(t, `{"code":"`+testCase.wantCode+`","message":"`+testCase.wantMessage+`"}`, recorder.Body.String())
+		})
+	}
+}
+
 func TestTaskPluginErrorFallbackIsSanitized(t *testing.T) {
 	for _, testCase := range []struct {
 		name       string
