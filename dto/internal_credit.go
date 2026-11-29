@@ -29,6 +29,12 @@ type CreditOperationRequest struct {
 	// WalletOverflow 表示订阅池耗尽后是否允许回落永久钱包，缺省 true。
 	WalletOverflow *bool `json:"wallet_overflow"`
 
+	// CarryFromExternalSubscriptionIds 仅用于 subscription_activate：升档、加席位时列出
+	// 本次折价替换掉的旧订阅，新订阅首期预置「旧订阅本期已用 × 本期剩余时间比例」的用量。
+	CarryFromExternalSubscriptionIds []string `json:"carry_from_external_subscription_ids,omitempty"`
+	// 缺省不均分；缩席时每个新席位只取结转总额的这一份。
+	CarrySplitCount int `json:"carry_split_count,omitempty"`
+
 	Reason string `json:"reason"`
 }
 

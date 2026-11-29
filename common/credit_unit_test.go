@@ -63,3 +63,16 @@ func TestCreditRoundTrip(t *testing.T) {
 		assert.Equal(t, amount, FormatQuotaAsCredits(quota))
 	}
 }
+
+func TestFormattedCreditsParseBackAtAnyScale(t *testing.T) {
+	// 回执里的额度可能是 6 位小数，读回来必须与原 quota 一致。
+	for _, quota := range []int64{0, 1, 5, 199999999, 500000000} {
+		parsed, err := ParseFormattedCreditsToQuota(FormatQuotaAsCredits(quota))
+		require.NoError(t, err)
+		assert.Equal(t, quota, parsed)
+	}
+	for _, amount := range []string{"", "-1", "0.000001", "x"} {
+		_, err := ParseFormattedCreditsToQuota(amount)
+		assert.Error(t, err, amount)
+	}
+}

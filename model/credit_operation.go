@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -145,6 +146,8 @@ type normalizedCreditOperation struct {
 	cycleSeconds           int64
 	cycleCount             int // 0 = 无限期循环（免费档）
 	walletOverflow         bool
+	carryFrom              []string
+	carrySplit             int // 0 = 不均分
 	reason                 string
 }
 
@@ -153,6 +156,9 @@ type normalizedCreditOperation struct {
 const CycleSecondsFixed int64 = 30 * 24 * 60 * 60
 
 const maxCreditCycleCount = 12
+
+// maxCarryFromSources 限定一次激活可结转的旧订阅数（企业缩席升档时多个旧席位并入一席）。
+const maxCarryFromSources = 1000
 
 // payloadFingerprint 是参与幂等冲突检测的字段集合。
 // 故意排除 reason（自由文本，改文案不应把重投判成载荷冲突）。
@@ -166,6 +172,9 @@ type payloadFingerprint struct {
 	CycleSeconds           int64  `json:"cycle_seconds"`
 	CycleCount             int    `json:"cycle_count"`
 	WalletOverflow         bool   `json:"wallet_overflow"`
+	// omitempty：不带结转的存量事件指纹保持不变。
+	CarryFrom  []string `json:"carry_from_external_subscription_ids,omitempty"`
+	CarrySplit int      `json:"carry_split_count,omitempty"`
 }
 
 func (n *normalizedCreditOperation) payloadHash() (string, error) {
@@ -179,6 +188,8 @@ func (n *normalizedCreditOperation) payloadHash() (string, error) {
 		CycleSeconds:           n.cycleSeconds,
 		CycleCount:             n.cycleCount,
 		WalletOverflow:         n.walletOverflow,
+		CarryFrom:              n.carryFrom,
+		CarrySplit:             n.carrySplit,
 	})
 	if err != nil {
 		return "", err
@@ -234,6 +245,29 @@ func normalizeCreditOperationRequest(req *dto.CreditOperationRequest) (*normaliz
 		}
 		normalized.quotaAmount = quota
 		normalized.creditAmount = strings.TrimSpace(req.CreditAmount)
+	}
+
+	if len(req.CarryFromExternalSubscriptionIds) > 0 {
+		if normalized.operationType != CreditOperationSubscriptionActivate || len(req.CarryFromExternalSubscriptionIds) > maxCarryFromSources {
+			return nil, creditError(http.StatusBadRequest, CreditErrorInvalidRequest, false,
+				"carry_from_external_subscription_ids is only valid for subscription_activate with at most %d entries", maxCarryFromSources)
+		}
+		for _, raw := range req.CarryFromExternalSubscriptionIds {
+			source := strings.TrimSpace(raw)
+			if source == "" || len(source) > 128 || source == normalized.externalSubscriptionId || slices.Contains(normalized.carryFrom, source) {
+				return nil, creditError(http.StatusBadRequest, CreditErrorInvalidRequest, false,
+					"carry_from_external_subscription_ids must be distinct non-empty ids other than the new one")
+			}
+			normalized.carryFrom = append(normalized.carryFrom, source)
+		}
+	}
+
+	if split := req.CarrySplitCount; split != 0 {
+		if split < 2 || split > maxCarryFromSources || len(normalized.carryFrom) == 0 {
+			return nil, creditError(http.StatusBadRequest, CreditErrorInvalidRequest, false,
+				"carry_split_count must be between 2 and %d and requires carry sources", maxCarryFromSources)
+		}
+		normalized.carrySplit = split
 	}
 
 	switch normalized.operationType {
@@ -469,11 +503,11 @@ func applyCreditOperationTx(tx *gorm.DB, n *normalizedCreditOperation, now int64
 	case CreditOperationWalletRevoke:
 		return n.quotaAmount, nil, adjustWalletQuotaTx(tx, n.userId, -n.quotaAmount)
 	case CreditOperationSubscriptionActivate:
-		sub, err := activateExternalSubscriptionTx(tx, n, now)
+		sub, granted, err := activateExternalSubscriptionTx(tx, n, now)
 		if err != nil {
 			return 0, nil, err
 		}
-		return sub.AmountTotal, sub, nil
+		return granted, sub, nil
 	case CreditOperationSubscriptionExpire:
 		sub, err := expireExternalSubscriptionTx(tx, n.externalSubscriptionId, now)
 		if err != nil {

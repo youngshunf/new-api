@@ -72,6 +72,26 @@ func ParseCreditAmountToQuota(amount string) (int64, error) {
 	return big.Int64(), nil
 }
 
+// ParseFormattedCreditsToQuota 是 FormatQuotaAsCredits 的逆运算，用于读回回执里的额度。
+//
+// 与入参口径不同：回执可能有 6 位小数（quota 不是 5 的倍数时），这里不限小数位，
+// 只要求非负且 credit × QuotaPerUnit 是整数。
+func ParseFormattedCreditsToQuota(amount string) (int64, error) {
+	credits, err := decimal.NewFromString(amount)
+	if err != nil || credits.IsNegative() {
+		return 0, ErrInvalidCreditAmount
+	}
+	perUnit, err := quotaPerUnitDecimal()
+	if err != nil {
+		return 0, err
+	}
+	quota := credits.Mul(perUnit)
+	if !quota.IsInteger() || !quota.BigInt().IsInt64() {
+		return 0, ErrInvalidCreditAmount
+	}
+	return quota.BigInt().Int64(), nil
+}
+
 // FormatQuotaAsCredits 把内部 quota 整数格式化成十进制积分字符串。
 //
 // 任意整数 quota 除以 QuotaPerUnit 都能精确表示（500000 = 2^5 × 5^6，

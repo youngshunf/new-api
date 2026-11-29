@@ -3,8 +3,11 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/http"
 	"time"
+
+	"github.com/QuantumNous/new-api/common"
 
 	"gorm.io/gorm"
 )
@@ -31,37 +34,104 @@ type expiredSubscriptionResult struct {
 	expiredRemainingQuota int64
 }
 
-// activateExternalSubscriptionTx 幂等创建或命中一条外部合同投影。
+// carriedOverQuotaTx 计算升档结转：每个旧订阅「本期已用 × 本期剩余时间比例」之和。
+//
+// 云端按剩余时间折价退了旧合同的钱，已经花掉的部分就按同一比例带到新合同首期。
+// 旧订阅通常刚由 subscription_expire 关闭（用量列已被抬满），已用量取该次过期回执：
+// 总额 − 回收额；没有过期回执说明它是自然到期的，本期没有剩余价值。
+//
+// splitCount > 1 用于缩席：每个新席位都带全部旧席位，各取总额的一份，避免某一席装不下的部分被免掉。
+func carriedOverQuotaTx(tx *gorm.DB, sources []string, splitCount int, now int64) (int64, error) {
+	carried := int64(0)
+	for _, source := range sources {
+		var sub UserSubscription
+		found := tx.Where("external_subscription_id = ?", source).Limit(1).Find(&sub)
+		if found.Error != nil {
+			return 0, found.Error
+		}
+		if found.RowsAffected == 0 {
+			// 旧订阅从未投影过（零额度合同不下发激活），没有可结转的用量。
+			continue
+		}
+		anchor := sub.LastResetTime
+		if anchor <= 0 {
+			anchor = sub.StartTime
+		}
+		if sub.CycleSeconds <= 0 {
+			continue
+		}
+		remaining := min(max(anchor+sub.CycleSeconds-now, 0), sub.CycleSeconds)
+
+		used := int64(0)
+		switch {
+		case sub.Status == SubscriptionStatusExpired:
+			var expiry CreditOperation
+			record := tx.Where("external_subscription_id = ? AND operation_type = ? AND status = ?",
+				source, CreditOperationSubscriptionExpire, CreditOperationStatusSucceeded).
+				Order("id asc").Limit(1).Find(&expiry)
+			if record.Error != nil {
+				return 0, record.Error
+			}
+			if record.RowsAffected > 0 {
+				reclaimed, err := common.ParseFormattedCreditsToQuota(expiry.AppliedCredits)
+				if err != nil {
+					return 0, fmt.Errorf("expire receipt of %s has invalid applied_credits: %w", source, err)
+				}
+				used = sub.AmountTotal - reclaimed
+			}
+		case sub.NextResetTime == 0 || sub.NextResetTime > now:
+			used = sub.AmountUsed
+		}
+		used = min(max(used, 0), sub.AmountTotal)
+		// 128 位乘除避免溢出；remaining ≤ CycleSeconds，商不超过 used。
+		high, low := bits.Mul64(uint64(used), uint64(remaining))
+		share, _ := bits.Div64(high, low, uint64(sub.CycleSeconds))
+		carried += int64(share)
+	}
+	if splitCount > 1 {
+		carried /= int64(splitCount)
+	}
+	return carried, nil
+}
+
+// activateExternalSubscriptionTx 幂等创建或命中一条外部合同投影，返回投影与本次发放额度。
 //
 // 语义要点：
 //   - 同 external_subscription_id 重复 activate 直接返回原投影，不重复发额度；
 //   - start_at > now 建成 scheduled（未来合同），到点由维护任务原子切换为 active；
 //   - 立即生效的合同会先把该用户其它 active 外部合同投影过期并清零（升级语义），
 //     保证同一时刻只有一个可用的 Cloud 合同池；
-//   - 免费档 end_at = 0（无商业到期）、cycle_count = 0（无限期循环），但仍有 cycle_seconds。
-func activateExternalSubscriptionTx(tx *gorm.DB, n *normalizedCreditOperation, now int64) (*UserSubscription, error) {
+//   - 免费档 end_at = 0（无商业到期）、cycle_count = 0（无限期循环），但仍有 cycle_seconds；
+//   - 带结转来源时首期预置已用量，下一周期照常整额重置。
+func activateExternalSubscriptionTx(tx *gorm.DB, n *normalizedCreditOperation, now int64) (*UserSubscription, int64, error) {
 	// 按用户加锁串行化：唯一性与「只有一个 active」都靠这把锁保证，
 	// 而不是靠三端语法不通用的部分唯一索引。
 	var owned []UserSubscription
 	if err := lockForUpdate(tx).Where("user_id = ?", n.userId).Find(&owned).Error; err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	var existing UserSubscription
 	found := tx.Where("external_subscription_id = ?", n.externalSubscriptionId).Limit(1).Find(&existing)
 	if found.Error != nil {
-		return nil, found.Error
+		return nil, 0, found.Error
 	}
 	if found.RowsAffected > 0 {
 		if existing.UserId != n.userId {
-			return nil, terminalFailure(CreditFailureSubscriptionStateConflict,
+			return nil, 0, terminalFailure(CreditFailureSubscriptionStateConflict,
 				"external subscription %s already belongs to newapi user %d", n.externalSubscriptionId, existing.UserId)
 		}
-		return &existing, nil
+		return &existing, existing.AmountTotal, nil
 	}
 
 	if err := ensureCreditUserExistsTx(tx, n.userId); err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+
+	// 必须在下面关闭旧投影之前读：关闭会把用量列抬满。
+	carried, err := carriedOverQuotaTx(tx, n.carryFrom, n.carrySplit, now)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	status := SubscriptionStatusActive
@@ -76,16 +146,17 @@ func activateExternalSubscriptionTx(tx *gorm.DB, n *normalizedCreditOperation, n
 				continue
 			}
 			if err := closeSubscriptionCycleTx(tx, &superseded, now); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 	}
 
 	sub := &UserSubscription{
-		UserId:                 n.userId,
-		PlanId:                 0,
-		AmountTotal:            n.quotaAmount,
-		AmountUsed:             0,
+		UserId:      n.userId,
+		PlanId:      0,
+		AmountTotal: n.quotaAmount,
+		// 结转只占首期；超过整期额度时首期记满，不能让 AmountTotal 变 0（0 表示不限额）。
+		AmountUsed:             min(carried, n.quotaAmount),
 		StartTime:              n.startAt,
 		EndTime:                n.endAt,
 		Status:                 status,
@@ -98,13 +169,13 @@ func activateExternalSubscriptionTx(tx *gorm.DB, n *normalizedCreditOperation, n
 	}
 	next, err := nextSubscriptionResetTime(tx, sub, time.Unix(n.startAt, 0))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	sub.NextResetTime = next
 	if err := tx.Create(sub).Error; err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return sub, nil
+	return sub, sub.AmountTotal - sub.AmountUsed, nil
 }
 
 // expireExternalSubscriptionTx 幂等过期一条外部合同投影，并显式清空剩余额度。
@@ -120,6 +191,10 @@ func expireExternalSubscriptionTx(tx *gorm.DB, externalSubscriptionId string, no
 	remaining := int64(0)
 	if sub.AmountTotal > sub.AmountUsed {
 		remaining = sub.AmountTotal - sub.AmountUsed
+	}
+	// 到点未跑的重置：本期还没用过，回执按整期剩余记（与账户快照同一口径）。
+	if sub.Status == SubscriptionStatusActive && sub.NextResetTime > 0 && sub.NextResetTime <= now {
+		remaining = sub.AmountTotal
 	}
 	if sub.Status == SubscriptionStatusExpired {
 		// 已经过期：幂等命中，回执按「本次清空 0」计，不再重复回收。
@@ -236,6 +311,10 @@ func realignSubscriptionCycleTx(tx *gorm.DB, sub *UserSubscription, now int64) e
 	if err != nil {
 		return err
 	}
+	// 仍在首期时保留已预置的结转用量，只有跨过周期边界才清零。
+	if next > 0 && next <= now {
+		sub.AmountUsed = 0
+	}
 	for next > 0 && next <= now {
 		base = time.Unix(next, 0)
 		next, err = nextSubscriptionResetTime(tx, sub, base)
@@ -245,7 +324,6 @@ func realignSubscriptionCycleTx(tx *gorm.DB, sub *UserSubscription, now int64) e
 	}
 	sub.LastResetTime = base.Unix()
 	sub.NextResetTime = next
-	sub.AmountUsed = 0
 	return tx.Save(sub).Error
 }
 
