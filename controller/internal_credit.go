@@ -22,11 +22,13 @@ import (
 // 任何「按 Cloud 计算值设置绝对余额」的入口都不在这里，也不会被加回来——
 // 那正是造成「超额仍可用」的反向数据流。
 
-const maxInternalCreditRequestBody = 8 * 1024
+// 缩席升档的结转清单最多 1000 个旧订阅号，约 45KB。
+const maxInternalCreditRequestBody = 64 * 1024
 
 // creditRequestAllowedFields 是 CreditOperationRequest 的字段白名单。
 // 对外契约是 additionalProperties: false：多余字段直接 400，
 // 免得把 credit_amount 拼错的请求当成「没带金额」静默走另一条分支。
+// dto 加字段必须同步登记，否则带该字段的请求整条被拒。
 var creditRequestAllowedFields = map[string]struct{}{
 	"operation_type":           {},
 	"newapi_user_id":           {},
@@ -38,6 +40,9 @@ var creditRequestAllowedFields = map[string]struct{}{
 	"cycle_count":              {},
 	"wallet_overflow":          {},
 	"reason":                   {},
+
+	"carry_from_external_subscription_ids": {},
+	"carry_split_count":                    {},
 }
 
 func decodeCreditOperationRequest(c *gin.Context) (*dto.CreditOperationRequest, error) {
