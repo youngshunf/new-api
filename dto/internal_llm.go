@@ -52,9 +52,10 @@ type LlmModelInventoryEntry struct {
 	Description            string               `json:"description,omitempty"`
 	Tags                   string               `json:"tags,omitempty"`
 	BillingFacts           LlmModelBillingFacts `json:"billing_facts"`
-	// CreditRateMicro 是一次标准对话请求消耗的积分，单位 micro-credit（1e-5 积分），与扣费同一个求值器算出
-	// （设计 §7）。界面以 1 积分为 1x 显示成「Nx」。只给对话模型；算不出时缺省，不填默认值。
-	CreditRateMicro *int64 `json:"credit_rate_micro,omitempty"`
+	// CreditPerMtokMicro 是按标准用量配比（输入 2.4 万含缓存命中 1.8 万，输出 500）折算到每百万 token 的综合积分，
+	// 单位 micro-credit（1e-5 积分），与扣费同一个求值器算出（设计 §7）。界面以标准质量档的平均值为 1x 显示「Nx」。
+	// 只给对话模型；算不出时缺省，不填默认值。
+	CreditPerMtokMicro *int64 `json:"credit_per_mtok_micro,omitempty"`
 }
 
 // LlmInventoryVendor 是供应商信息，供平台填 `llm.model_profile.vendor`。

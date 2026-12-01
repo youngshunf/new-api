@@ -140,7 +140,7 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 		endpointTypes = slices.Compact(endpointTypes)
 
 		entry := dto.LlmModelInventoryEntry{
-			CreditRateMicro:        creditRateFor(item, enableGroups, groupRatio),
+			CreditPerMtokMicro:     creditRateFor(item, enableGroups, groupRatio),
 			ModelName:              item.ModelName,
 			SupportedEndpointTypes: endpointTypes,
 			EnableGroups:           enableGroups,
@@ -207,7 +207,7 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 	return inventory, nil
 }
 
-// creditRateFor 求一个对话模型的积分消耗速率（一次标准对话请求消耗的 micro-credit）；算不出就缺省。
+// creditRateFor 求一个对话模型的积分消耗速率（每百万 token 的综合 micro-credit）；算不出就缺省。
 //
 // 倍率只取云端账户所在的分组（model.InternalAccountGroup）：速率必须等于这些账户实际被扣的价，
 // 「启用分组里取最低」会在多个分组倍率不同时低报。模型没有对该分组开放、配了该分组的特殊倍率
@@ -230,7 +230,7 @@ func creditRateFor(item model.Pricing, enableGroups []string, groupRatio map[str
 			return nil
 		}
 	}
-	micro, ok := service.ComputeCreditRateMicro(service.CreditRateInput{Expression: item.BillingExpr, GroupRatio: ratio})
+	micro, ok := service.ComputeCreditPerMtokMicro(service.CreditRateInput{Expression: item.BillingExpr, GroupRatio: ratio})
 	if !ok {
 		return nil
 	}

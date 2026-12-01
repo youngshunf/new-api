@@ -10,15 +10,16 @@ import (
 
 // 对话模型的积分消耗速率（模型积分定价设计 §7）。
 //
-// 只算一个数：一次标准对话请求消耗多少积分。界面以 1 积分为基础速率 1x，显示成「0.45x」「3.6x」，
+// 只算一个数：按标准用量配比折算到每百万 token 的综合积分。配比不是按次计价，而是一份固定的 token 构成，
+// 所以输入价与输出价的差异都计入。界面以标准质量档的平均值为基础速率 1x，显示成「0.45x」「3.6x」，
 // 只求大概，不求精确。与扣费用同一个求值器（billingexpr），不解析表达式文本。
 //
 // 能自证才下发，自证不了整项缺省（不填默认值）。下列情形一律缺省：
 //   - 不是纯 token 计价的对话表达式：按次、按张、任务用量；
 //   - 读了请求内容（param、header）、日期（month、day、minute），或标准请求里没有的用量（图片、音频 token）。
 
-// 标准请求：总输入 24000，其中缓存命中 18000、缓存写 2000、新输入 4000，输出 500
-// （按测试环境近 30 天对话调用取整，设计 §7.2）。
+// 标准用量配比：总输入 24000，其中缓存命中 18000、缓存写 2000、新输入 4000，输出 500
+// （按测试环境近 30 天对话调用取整，设计 §7.2）。折算到每百万 token 时分母是输入与输出之和。
 const (
 	standardInputTokens      = 24000
 	standardCacheReadTokens  = 18000
@@ -58,8 +59,8 @@ type CreditRateInput struct {
 	GroupRatio float64
 }
 
-// ComputeCreditRateMicro 求一次标准对话请求消耗的积分（micro-credit）；算不出就返回 false。
-func ComputeCreditRateMicro(input CreditRateInput) (int64, bool) {
+// ComputeCreditPerMtokMicro 求每百万 token 的综合积分（micro-credit）；算不出就返回 false。
+func ComputeCreditPerMtokMicro(input CreditRateInput) (int64, bool) {
 	if input.Expression == "" || !(input.GroupRatio > 0) || math.IsInf(input.GroupRatio, 0) {
 		return 0, false
 	}
@@ -103,6 +104,8 @@ func ComputeCreditRateMicro(input CreditRateInput) (int64, bool) {
 	// token 计价的表达式输出是「美元 × 百万」。先收敛到 1e-4 micro 再向上取整，
 	// 浮点累加的尾差（356400.00000000006）不能多收 1 micro。
 	credits := highest / 1_000_000 * input.GroupRatio
+	// 折算到每百万 token：标准配比共 24500 个 token。
+	credits *= 1_000_000 / float64(standardInputTokens+standardOutputTokens)
 	micro := math.Ceil(math.Round(credits*creditMicroPerCredit*1e4) / 1e4)
 	if math.IsNaN(micro) || micro <= 0 || micro >= maxCreditMicro {
 		return 0, false

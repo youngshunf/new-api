@@ -22,15 +22,15 @@ const rateGroupRatio = 180.0
 
 func rateOf(t *testing.T, expression string) int64 {
 	t.Helper()
-	micro, ok := ComputeCreditRateMicro(CreditRateInput{Expression: expression, GroupRatio: rateGroupRatio})
+	micro, ok := ComputeCreditPerMtokMicro(CreditRateInput{Expression: expression, GroupRatio: rateGroupRatio})
 	require.True(t, ok, "表达式应能算出速率")
 	return micro
 }
 
-// 速率必须等于同一用量的实际扣费：用结算同一条路径（BuildTieredTokenParams + TryTieredSettle）
-// 对标准请求结算，再把 quota 换成 micro-credit 比较。
+// 速率必须与同一用量的实际扣费同源：用结算同一条路径（BuildTieredTokenParams + TryTieredSettle）
+// 对标准配比结算，再折算到每百万 token 比较。
 func TestCreditRateEqualsActualSettlement(t *testing.T) {
-	// 标准请求：总输入 24000、缓存命中 18000、缓存写 2000、输出 500。
+	// 标准配比：总输入 24000、缓存命中 18000、缓存写 2000、输出 500。
 	usage := &dto.Usage{PromptTokens: 24000, CompletionTokens: 500}
 	usage.PromptTokensDetails.CachedTokens = 18000
 	usage.PromptTokensDetails.CachedCreationTokens = 2000
@@ -40,18 +40,28 @@ func TestCreditRateEqualsActualSettlement(t *testing.T) {
 			info := makeRelayInfo(expression, rateGroupRatio, 24000, 500)
 			ok, quota, _ := TryTieredSettle(info, BuildTieredTokenParams(usage, false, billingexpr.UsedVars(expression)))
 			require.True(t, ok)
-			// quota 的最小单位是 1/500000 积分 = 0.2 micro；速率向上取整到 micro，两者相差不到 1 micro。
-			settledMicro := float64(quota) / common.QuotaPerUnit * 100000
-			assert.InDelta(t, settledMicro, float64(rateOf(t, expression)), 1.0)
+			// quota 的最小单位是 1/500000 积分；一次标准请求的积分折算到每百万 token（24500 个）。
+			perMtokMicro := float64(quota) / common.QuotaPerUnit * 100000 * 1_000_000 / 24500
+			// 折算放大了取整误差（约 40 倍），容许 40 micro。
+			assert.InDelta(t, perMtokMicro, float64(rateOf(t, expression)), 40)
 		})
 	}
 }
 
 func TestCreditRateKnownPrices(t *testing.T) {
-	// 4000 × 2 + 500 × 10 + 18000 × 0.1 + 2000 × 2.5 = 19800 美元·微 → 0.0198 × 180 = 3.564 积分。
-	assert.Equal(t, int64(356400), rateOf(t, rateSonnetExpr))
-	// Haiku 标准请求落在 100000 以内的标准档：4000 × 0.1 + 500 × 0.5 + 18000 × 0.01 + 2000 × 0.125 = 1080 → 0.1944 积分。
-	assert.Equal(t, int64(19440), rateOf(t, rateHaikuExpr))
+	// Sonnet：4000 × 2 + 500 × 10 + 18000 × 0.1 + 2000 × 2.5 = 19800 美元·微 → 0.0198 美元 × 180 = 3.564 积分，
+	// 折算每百万 token（24500 个）= 3.564 × 1e6 / 24500 ≈ 145.4694 积分。
+	assert.Equal(t, int64(14546939), rateOf(t, rateSonnetExpr))
+	// Haiku 标准配比落在 100000 以内的标准档：1080 美元·微 → 0.1944 积分 → 每百万 token ≈ 7.9347 积分。
+	assert.Equal(t, int64(793470), rateOf(t, rateHaikuExpr))
+}
+
+// 综合价同时计入输入与输出：输出价高的模型，综合价高于「只看输入价折算」的结果；
+// 反过来，只给输入价的表达式（向量、语音合成、识别）没有输出，整项缺省，不拿输入价冒充综合价。
+func TestCreditRateCountsOutputPriceNotJustInput(t *testing.T) {
+	cheapInput := `tier("base", p * 1 + c * 10)` // 输出价是输入价的 10 倍
+	flat := `tier("base", p * 1 + c * 1)`        // 输入输出同价
+	assert.Greater(t, rateOf(t, cheapInput), rateOf(t, flat))
 }
 
 // 分时价取一周里的最高价（高峰），低于它的非高峰价不能被取到。
@@ -62,7 +72,9 @@ func TestCreditRateTimeVaryingUsesPeak(t *testing.T) {
 	cost, trace, err := billingexpr.RunExprWithRequest(rateDeepSeekExpr, params, billingexpr.RequestInput{Now: peak})
 	require.NoError(t, err)
 	require.Equal(t, "peak", trace.MatchedTier)
-	assert.Equal(t, int64(cost/1_000_000*rateGroupRatio*100000+0.5), rateOf(t, rateDeepSeekExpr))
+	// 同一个高峰价：一次标准配比的积分，折算到每百万 token（24500 个）。
+	peakPerMtok := cost / 1_000_000 * rateGroupRatio * 100000 * 1_000_000 / 24500
+	assert.InDelta(t, peakPerMtok, float64(rateOf(t, rateDeepSeekExpr)), 1)
 
 	offPeak := time.Date(2026, time.January, 7, 3, 0, 0, 0, time.FixedZone("CST", 8*3600))
 	offCost, offTrace, err := billingexpr.RunExprWithRequest(rateDeepSeekExpr, params, billingexpr.RequestInput{Now: offPeak})
@@ -105,7 +117,7 @@ func TestCreditRateOmittedWhenNotComputable(t *testing.T) {
 		"请求头倍率":      {Expression: `(tier("base", p * 5 + c * 25)) * (has(header("anthropic-beta"), "fast-mode") ? 6 : 1)`, GroupRatio: rateGroupRatio},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, ok := ComputeCreditRateMicro(input)
+			_, ok := ComputeCreditPerMtokMicro(input)
 			assert.False(t, ok)
 		})
 	}

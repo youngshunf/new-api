@@ -241,26 +241,26 @@ func TestModelInventoryCarriesCreditRate(t *testing.T) {
 
 	byName := build(pricing(sonnet, nil), ratios)
 	require.Contains(t, byName, "claude-sonnet-5-5")
-	require.NotNil(t, byName["claude-sonnet-5-5"].CreditRateMicro)
-	assert.Equal(t, int64(356400), *byName["claude-sonnet-5-5"].CreditRateMicro)
+	require.NotNil(t, byName["claude-sonnet-5-5"].CreditPerMtokMicro)
+	assert.Equal(t, int64(14546939), *byName["claude-sonnet-5-5"].CreditPerMtokMicro)
 	require.Contains(t, byName, "legacy-ratio")
-	assert.Nil(t, byName["legacy-ratio"].CreditRateMicro, "没有表达式的模型不下发速率")
+	assert.Nil(t, byName["legacy-ratio"].CreditPerMtokMicro, "没有表达式的模型不下发速率")
 
 	t.Run("倍率取云端账户所在分组 default，不取别的分组里更低的那个", func(t *testing.T) {
 		mixed := build(pricing(sonnet, nil), map[string]float64{"default": 180, "vip": 90})
-		require.NotNil(t, mixed["claude-sonnet-5-5"].CreditRateMicro)
-		// 云端账户都在 default，实扣 3.564 积分；vip 的 90 倍率不能把速率拉低成 1.782。
-		assert.Equal(t, int64(356400), *mixed["claude-sonnet-5-5"].CreditRateMicro)
+		require.NotNil(t, mixed["claude-sonnet-5-5"].CreditPerMtokMicro)
+		// 云端账户都在 default，倍率 180；vip 的 90 倍率不能把速率拉低一半。
+		assert.Equal(t, int64(14546939), *mixed["claude-sonnet-5-5"].CreditPerMtokMicro)
 	})
 
 	t.Run("模型没有对 default 开放、或 default 没配倍率：整项缺省", func(t *testing.T) {
 		onlyVip := build(pricing(sonnet, func(item *model.Pricing) { item.EnableGroup = []string{"vip"} }), ratios)
 		require.Contains(t, onlyVip, "claude-sonnet-5-5")
-		assert.Nil(t, onlyVip["claude-sonnet-5-5"].CreditRateMicro)
+		assert.Nil(t, onlyVip["claude-sonnet-5-5"].CreditPerMtokMicro)
 		for _, groups := range []map[string]float64{{"vip": 180}, nil} {
 			noRatio := build(pricing(sonnet, nil), groups)
 			require.Contains(t, noRatio, "claude-sonnet-5-5")
-			assert.Nil(t, noRatio["claude-sonnet-5-5"].CreditRateMicro)
+			assert.Nil(t, noRatio["claude-sonnet-5-5"].CreditPerMtokMicro)
 		}
 	})
 
@@ -269,11 +269,11 @@ func TestModelInventoryCarriesCreditRate(t *testing.T) {
 			item.BillingPluginVariants = []model.PricingPluginVariant{{PluginKey: "kie", BillingExpr: `tier("base", p * 9)`}}
 		}), ratios)
 		require.Contains(t, override, "claude-sonnet-5-5")
-		assert.Nil(t, override["claude-sonnet-5-5"].CreditRateMicro)
+		assert.Nil(t, override["claude-sonnet-5-5"].CreditPerMtokMicro)
 		same := build(pricing(sonnet, func(item *model.Pricing) {
 			item.BillingPluginVariants = []model.PricingPluginVariant{{PluginKey: "kie", BillingExpr: sonnet}}
 		}), ratios)
-		require.NotNil(t, same["claude-sonnet-5-5"].CreditRateMicro, "变体表达式与模型级相同时速率可信")
+		require.NotNil(t, same["claude-sonnet-5-5"].CreditPerMtokMicro, "变体表达式与模型级相同时速率可信")
 	})
 
 	t.Run("配了 default 到 default 的特殊倍率：速率读不到它，整项缺省", func(t *testing.T) {
@@ -281,7 +281,7 @@ func TestModelInventoryCarriesCreditRate(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{}`)) })
 		special := build(pricing(sonnet, nil), ratios)
 		require.Contains(t, special, "claude-sonnet-5-5")
-		assert.Nil(t, special["claude-sonnet-5-5"].CreditRateMicro)
+		assert.Nil(t, special["claude-sonnet-5-5"].CreditPerMtokMicro)
 	})
 
 	t.Run("速率进了摘要：公式不变，只改分组倍率，摘要也要变", func(t *testing.T) {
