@@ -135,11 +135,11 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 			}
 			return strings.Contains(fmt.Sprint(source), substr)
 		},
-		"hour":    func(tz string) int { return timeInZone(tz).Hour() },
-		"minute":  func(tz string) int { return timeInZone(tz).Minute() },
-		"weekday": func(tz string) int { return int(timeInZone(tz).Weekday()) },
-		"month":   func(tz string) int { return int(timeInZone(tz).Month()) },
-		"day":     func(tz string) int { return timeInZone(tz).Day() },
+		"hour":    func(tz string) int { return timeInZone(tz, request.Now).Hour() },
+		"minute":  func(tz string) int { return timeInZone(tz, request.Now).Minute() },
+		"weekday": func(tz string) int { return int(timeInZone(tz, request.Now).Weekday()) },
+		"month":   func(tz string) int { return int(timeInZone(tz, request.Now).Month()) },
+		"day":     func(tz string) int { return timeInZone(tz, request.Now).Day() },
 		"max":     math.Max,
 		"min":     math.Min,
 		"abs":     math.Abs,
@@ -158,16 +158,21 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 	return f, trace, nil
 }
 
-func timeInZone(tz string) time.Time {
+// timeInZone reads the pinned instant when one is given, the wall clock otherwise.
+func timeInZone(tz string, pinned time.Time) time.Time {
+	now := pinned
+	if now.IsZero() {
+		now = time.Now()
+	}
 	tz = strings.TrimSpace(tz)
 	if tz == "" {
-		return time.Now().UTC()
+		return now.UTC()
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return time.Now().UTC()
+		return now.UTC()
 	}
-	return time.Now().In(loc)
+	return now.In(loc)
 }
 
 func normalizeHeaders(headers map[string]string) map[string]string {

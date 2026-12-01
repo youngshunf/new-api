@@ -21,8 +21,11 @@ const (
 	InternalAccountErrorIdempotencyConflict = "idempotency_conflict"
 	InternalAccountWorkspaceKindPersonal    = "personal"
 	InternalAccountWorkspaceKindEnterprise  = "enterprise"
-	internalAccountUsernamePrefix           = "iap-"
-	internalAccountProvisionKeyMaxLength    = 64
+	// InternalAccountGroup 是云端开户时写入的用户分组；租约令牌不另设分组，扣费倍率因此取这个分组。
+	// 库存下发的积分价也按它取倍率，两处必须同源。
+	InternalAccountGroup                 = "default"
+	internalAccountUsernamePrefix        = "iap-"
+	internalAccountProvisionKeyMaxLength = 64
 )
 
 var (
@@ -131,7 +134,7 @@ func ProvisionInternalAccount(provisionKey string, workspace *InternalAccountWor
 			DisplayName: "Cloud Account",
 			Role:        common.RoleCommonUser,
 			Status:      common.UserStatusEnabled,
-			Group:       "default",
+			Group:       InternalAccountGroup,
 			Quota:       0,
 			AffCode:     internalAccountAffCode(validatedKey),
 		}
