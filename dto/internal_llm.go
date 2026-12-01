@@ -41,32 +41,6 @@ type LlmModelBillingFacts struct {
 	BillingExpr string `json:"billing_expr,omitempty"`
 }
 
-// LlmCreditHeadline 是列表上显示的那一个数（模型积分定价设计 §7.3）。
-// 抬头不带规格：同一模型多档规格时取最低档，界面写「起」。
-type LlmCreditHeadline struct {
-	// Meter 取 standard_call、input_1m、request、image、video_second 等闭集之一。
-	Meter string `json:"meter"`
-	// CreditsMicro 是面向用户的积分价（已含分组倍率），1 micro = 1e-5 积分，非负整数。
-	CreditsMicro int64 `json:"credits_micro"`
-}
-
-// LlmCreditPriceLine 是悬停卡里的一行单价。
-type LlmCreditPriceLine struct {
-	Meter string `json:"meter"`
-	// Variant 是分辨率等规格名；没有规格时为 null。
-	Variant      *string `json:"variant"`
-	CreditsMicro int64   `json:"credits_micro"`
-}
-
-// LlmCreditPrice 是一个模型面向用户的积分价，与扣费用同一个表达式求值器算出（设计 §7.1）。
-// 整个对象可缺省：算不出就不下发，不填默认值。不下发倍率、公式、渠道与官方价。
-type LlmCreditPrice struct {
-	Headline LlmCreditHeadline    `json:"headline"`
-	Lines    []LlmCreditPriceLine `json:"lines"`
-	// VariesBy 是 time、context_length、resolution 的子集，说明价格随什么变化。
-	VariesBy []string `json:"varies_by"`
-}
-
 // LlmModelInventoryEntry 是一个模型在 NewAPI 侧的库存事实（设计 §5.1）。
 type LlmModelInventoryEntry struct {
 	ModelName string `json:"model_name"`
@@ -78,15 +52,9 @@ type LlmModelInventoryEntry struct {
 	Description            string               `json:"description,omitempty"`
 	Tags                   string               `json:"tags,omitempty"`
 	BillingFacts           LlmModelBillingFacts `json:"billing_facts"`
-	// CreditPrice 是面向用户的积分价，随库存快照下发；算不出时缺省（设计 §7.3）。
-	CreditPrice *LlmCreditPrice `json:"credit_price,omitempty"`
-}
-
-// ExceedsModelBytes 报告这一条库存编码后是否超过单条上限；编码失败按超限处理。
-// 只用来在交付前判断要不要丢掉可缺省的积分价，真正的资源界仍由 ValidateResourceLimits 把关。
-func (entry LlmModelInventoryEntry) ExceedsModelBytes() bool {
-	encoded, err := common.Marshal(entry)
-	return err != nil || len(encoded) > LlmInventoryMaxModelBytes
+	// CreditRateMicro 是一次标准对话请求消耗的积分，单位 micro-credit（1e-5 积分），与扣费同一个求值器算出
+	// （设计 §7）。界面以 1 积分为 1x 显示成「Nx」。只给对话模型；算不出时缺省，不填默认值。
+	CreditRateMicro *int64 `json:"credit_rate_micro,omitempty"`
 }
 
 // LlmInventoryVendor 是供应商信息，供平台填 `llm.model_profile.vendor`。

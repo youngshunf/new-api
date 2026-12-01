@@ -140,7 +140,7 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 		endpointTypes = slices.Compact(endpointTypes)
 
 		entry := dto.LlmModelInventoryEntry{
-			CreditPrice:            creditPriceFor(item, enableGroups, groupRatio),
+			CreditRateMicro:        creditRateFor(item, enableGroups, groupRatio),
 			ModelName:              item.ModelName,
 			SupportedEndpointTypes: endpointTypes,
 			EnableGroups:           enableGroups,
@@ -160,10 +160,6 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 				BillingMode:          item.BillingMode,
 				BillingExpr:          item.BillingExpr,
 			},
-		}
-		// 积分价只是展示信息：加上它使单条超限时丢掉价格，不让整次库存同步因此失败。
-		if entry.CreditPrice != nil && entry.ExceedsModelBytes() {
-			entry.CreditPrice = nil
 		}
 		entries = append(entries, entry)
 	}
@@ -211,55 +207,34 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 	return inventory, nil
 }
 
-// creditPriceFor 算一个模型的积分价；算不出或超出单条库存的体积上限就缺省。
+// creditRateFor 求一个对话模型的积分消耗速率（一次标准对话请求消耗的 micro-credit）；算不出就缺省。
 //
-// 积分价只是展示信息：它不能让整次库存同步因为某一条记录超限而返回 503，
-// 超限时丢掉价格、库存照常交付。
-func creditPriceFor(item model.Pricing, enableGroups []string, groupRatio map[string]float64) *dto.LlmCreditPrice {
-	input, ok := creditPriceInput(item, enableGroups, groupRatio)
-	if !ok {
+// 倍率只取云端账户所在的分组（model.InternalAccountGroup）：速率必须等于这些账户实际被扣的价，
+// 「启用分组里取最低」会在多个分组倍率不同时低报。模型没有对该分组开放、配了该分组的特殊倍率
+// （扣费先查「用户分组→使用分组」，速率读不到它），或带有给出不同表达式的任务插件变体
+// （任务按插件覆盖价结算，模型级价不能冒充）时，宁可缺省。
+func creditRateFor(item model.Pricing, enableGroups []string, groupRatio map[string]float64) *int64 {
+	if item.BillingMode != billing_setting.BillingModeTieredExpr || item.BillingExpr == "" ||
+		!slices.Contains(enableGroups, model.InternalAccountGroup) {
 		return nil
-	}
-	return service.ComputeCreditPrice(input)
-}
-
-// creditPriceInput 整理求积分价的输入；展示价算不准的情形不交输入，由调用方整项缺省。
-//
-// 分组倍率只取云端账户所在的分组（model.InternalAccountGroup）：展示价必须等于这些账户实际被扣的价，
-// 「启用分组里取最低」会在多个分组倍率不同时低报。模型没有对该分组开放就没有可信的价。
-// 模型带有任务插件变体时，任务实际按各提供方的覆盖价结算，模型级表达式可能与之不同，
-// 展示哪一个都可能与扣费不符，所以只在变体没有给出不同表达式时才下发。
-func creditPriceInput(item model.Pricing, enableGroups []string, groupRatio map[string]float64) (service.CreditPriceInput, bool) {
-	if item.BillingMode != billing_setting.BillingModeTieredExpr || item.BillingExpr == "" {
-		return service.CreditPriceInput{}, false
-	}
-	if !slices.Contains(enableGroups, model.InternalAccountGroup) {
-		return service.CreditPriceInput{}, false
 	}
 	ratio, ok := groupRatio[model.InternalAccountGroup]
 	if !ok || !(ratio > 0) {
-		return service.CreditPriceInput{}, false
+		return nil
 	}
-	// 扣费先查「用户分组→使用分组」的特殊倍率（HandleGroupRatio）。云端账户两者都是同一个分组，
-	// 配了 default→default 就会改变实际倍率，展示价读不到它，宁可缺省。
 	if _, special := ratio_setting.GetGroupGroupRatio(model.InternalAccountGroup, model.InternalAccountGroup); special {
-		return service.CreditPriceInput{}, false
+		return nil
 	}
 	for _, variant := range item.BillingPluginVariants {
 		if variant.BillingExpr != item.BillingExpr {
-			return service.CreditPriceInput{}, false
+			return nil
 		}
 	}
-	input := service.CreditPriceInput{Expression: item.BillingExpr, GroupRatio: ratio}
-	if len(item.BillingUsageSchema) > 0 {
-		input.UsageEnums = make(map[string][]string, len(item.BillingUsageSchema))
-		for key, field := range item.BillingUsageSchema {
-			if len(field.Enum) > 0 {
-				input.UsageEnums[key] = append([]string(nil), field.Enum...)
-			}
-		}
+	micro, ok := service.ComputeCreditRateMicro(service.CreditRateInput{Expression: item.BillingExpr, GroupRatio: ratio})
+	if !ok {
+		return nil
 	}
-	return input, true
+	return &micro
 }
 
 // modelInventoryRevision 对快照取 sha256。

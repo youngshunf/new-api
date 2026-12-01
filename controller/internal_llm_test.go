@@ -13,7 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/migrations"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -206,9 +206,9 @@ func TestModelInventoryRevisionTracksEveryPublishedFact(t *testing.T) {
 	}
 }
 
-// 积分价随库存下发：由表达式 + 云端账户所在分组（default）的倍率算出。
-// 改价必须让 source_revision 变，否则平台看不到价格变化，界面会一直显示旧价。
-func TestModelInventoryCarriesCreditPrice(t *testing.T) {
+// 积分消耗速率随库存下发：由表达式 + 云端账户所在分组（default）的倍率算出，只给对话模型。
+// 改价必须让 source_revision 变，否则平台看不到价格变化，界面会一直显示旧速率。
+func TestModelInventoryCarriesCreditRate(t *testing.T) {
 	const sonnet = `tier("base", p * 2 + c * 10 + cr * 0.1 + cc * 2.5 + cc1h * 4)`
 	pricing := func(expression string, mutate func(*model.Pricing)) []model.Pricing {
 		entry := model.Pricing{
@@ -222,7 +222,7 @@ func TestModelInventoryCarriesCreditPrice(t *testing.T) {
 			mutate(&entry)
 		}
 		return []model.Pricing{entry, {
-			// 旧倍率计费没有表达式：不下发价格，而不是填一个默认值。
+			// 旧倍率计费没有表达式：不下发速率，而不是填一个默认值。
 			ModelName:              "legacy-ratio",
 			EnableGroup:            []string{"default"},
 			SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI},
@@ -237,36 +237,31 @@ func TestModelInventoryCarriesCreditPrice(t *testing.T) {
 		}
 		return byName
 	}
-	digest := func(rows []model.Pricing, groups map[string]float64) string {
-		return buildSampleInventory(t, rows, sampleVendors(), sampleEndpoints(), groups).SourceDigest
-	}
 	ratios := map[string]float64{"default": 180, "vip": 180}
 
 	byName := build(pricing(sonnet, nil), ratios)
 	require.Contains(t, byName, "claude-sonnet-5-5")
-	require.NotNil(t, byName["claude-sonnet-5-5"].CreditPrice)
-	assert.Equal(t, "standard_call", byName["claude-sonnet-5-5"].CreditPrice.Headline.Meter)
-	assert.Equal(t, int64(356400), byName["claude-sonnet-5-5"].CreditPrice.Headline.CreditsMicro)
+	require.NotNil(t, byName["claude-sonnet-5-5"].CreditRateMicro)
+	assert.Equal(t, int64(356400), *byName["claude-sonnet-5-5"].CreditRateMicro)
 	require.Contains(t, byName, "legacy-ratio")
-	assert.Nil(t, byName["legacy-ratio"].CreditPrice, "没有表达式的模型不下发价格")
+	assert.Nil(t, byName["legacy-ratio"].CreditRateMicro, "没有表达式的模型不下发速率")
 
 	t.Run("倍率取云端账户所在分组 default，不取别的分组里更低的那个", func(t *testing.T) {
 		mixed := build(pricing(sonnet, nil), map[string]float64{"default": 180, "vip": 90})
-		require.NotNil(t, mixed["claude-sonnet-5-5"].CreditPrice)
-		// 云端账户都在 default，实扣 3.564 积分；vip 的 90 倍率不能把展示价拉低成 1.782。
-		assert.Equal(t, int64(356400), mixed["claude-sonnet-5-5"].CreditPrice.Headline.CreditsMicro)
+		require.NotNil(t, mixed["claude-sonnet-5-5"].CreditRateMicro)
+		// 云端账户都在 default，实扣 3.564 积分；vip 的 90 倍率不能把速率拉低成 1.782。
+		assert.Equal(t, int64(356400), *mixed["claude-sonnet-5-5"].CreditRateMicro)
 	})
 
 	t.Run("模型没有对 default 开放、或 default 没配倍率：整项缺省", func(t *testing.T) {
 		onlyVip := build(pricing(sonnet, func(item *model.Pricing) { item.EnableGroup = []string{"vip"} }), ratios)
 		require.Contains(t, onlyVip, "claude-sonnet-5-5")
-		assert.Nil(t, onlyVip["claude-sonnet-5-5"].CreditPrice)
-		noRatio := build(pricing(sonnet, nil), map[string]float64{"vip": 180})
-		require.Contains(t, noRatio, "claude-sonnet-5-5")
-		assert.Nil(t, noRatio["claude-sonnet-5-5"].CreditPrice)
-		none := build(pricing(sonnet, nil), nil)
-		require.Contains(t, none, "claude-sonnet-5-5")
-		assert.Nil(t, none["claude-sonnet-5-5"].CreditPrice)
+		assert.Nil(t, onlyVip["claude-sonnet-5-5"].CreditRateMicro)
+		for _, groups := range []map[string]float64{{"vip": 180}, nil} {
+			noRatio := build(pricing(sonnet, nil), groups)
+			require.Contains(t, noRatio, "claude-sonnet-5-5")
+			assert.Nil(t, noRatio["claude-sonnet-5-5"].CreditRateMicro)
+		}
 	})
 
 	t.Run("任务插件给了不同的覆盖价：模型级价不能冒充实际扣费", func(t *testing.T) {
@@ -274,75 +269,29 @@ func TestModelInventoryCarriesCreditPrice(t *testing.T) {
 			item.BillingPluginVariants = []model.PricingPluginVariant{{PluginKey: "kie", BillingExpr: `tier("base", p * 9)`}}
 		}), ratios)
 		require.Contains(t, override, "claude-sonnet-5-5")
-		assert.Nil(t, override["claude-sonnet-5-5"].CreditPrice)
+		assert.Nil(t, override["claude-sonnet-5-5"].CreditRateMicro)
 		same := build(pricing(sonnet, func(item *model.Pricing) {
 			item.BillingPluginVariants = []model.PricingPluginVariant{{PluginKey: "kie", BillingExpr: sonnet}}
 		}), ratios)
-		require.NotNil(t, same["claude-sonnet-5-5"].CreditPrice, "变体表达式与模型级相同时价格可信")
+		require.NotNil(t, same["claude-sonnet-5-5"].CreditRateMicro, "变体表达式与模型级相同时速率可信")
 	})
 
-	t.Run("只影响价格的输入变了，摘要也必须变", func(t *testing.T) {
+	t.Run("配了 default 到 default 的特殊倍率：速率读不到它，整项缺省", func(t *testing.T) {
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"default":{"default":0.5}}`))
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{}`)) })
+		special := build(pricing(sonnet, nil), ratios)
+		require.Contains(t, special, "claude-sonnet-5-5")
+		assert.Nil(t, special["claude-sonnet-5-5"].CreditRateMicro)
+	})
+
+	t.Run("速率进了摘要：公式不变，只改分组倍率，摘要也要变", func(t *testing.T) {
 		// 同一份库存重算得到同一个摘要。
-		base := digest(pricing(sonnet, nil), ratios)
-		assert.Equal(t, base, digest(pricing(sonnet, nil), ratios))
-	})
-
-	t.Run("积分价进了摘要：只改分辨率枚举，库存条目其余字段不变，摘要也要变", func(t *testing.T) {
-		// 公式、倍率本来就在摘要里，改它们证明不了 credit_price 被计入。
-		// 分辨率枚举只出现在 credit_price.lines 里（不进 billing_facts），改它是唯一只影响价格的输入。
-		const video = `u("resolution") == "480P" ? tier("a", u("seconds") * 0.04) : tier("b", u("seconds") * 0.08)`
-		withEnums := func(enums ...string) []model.Pricing {
-			return []model.Pricing{{
-				ModelName:              "video-like",
-				EnableGroup:            []string{"default"},
-				SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI},
-				BillingMode:            "tiered_expr",
-				BillingExpr:            video,
-				BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
-					"resolution": {Enum: enums},
-					"seconds":    {Type: "number", Unit: "second"},
-				},
-			}}
+		digest := func(groups map[string]float64) string {
+			return buildSampleInventory(t, pricing(sonnet, nil), sampleVendors(), sampleEndpoints(), groups).SourceDigest
 		}
-		two := build(withEnums("480P", "720P"), ratios)["video-like"]
-		three := build(withEnums("480P", "720P", "1080P"), ratios)["video-like"]
-		require.NotNil(t, two.CreditPrice)
-		require.NotNil(t, three.CreditPrice)
-		require.Len(t, two.CreditPrice.Lines, 2)
-		require.Len(t, three.CreditPrice.Lines, 3)
-		assert.Equal(t, two.BillingFacts, three.BillingFacts, "两次的计费事实必须逐字相同，否则这条用例没有隔离出积分价")
-		assert.NotEqual(t, digest(withEnums("480P", "720P"), ratios), digest(withEnums("480P", "720P", "1080P"), ratios))
+		assert.Equal(t, digest(ratios), digest(ratios))
+		assert.NotEqual(t, digest(ratios), digest(map[string]float64{"default": 90, "vip": 180}))
 	})
-}
-
-// 积分价只是展示信息：单条库存超出体积上限时丢掉它，整次库存同步不能因此失败。
-func TestModelInventoryDropsCreditPriceInsteadOfFailingWhenEntryTooLarge(t *testing.T) {
-	enums := make([]string, 0, 80)
-	for i := range 80 {
-		enums = append(enums, fmt.Sprintf("RES-%04d-%s", i, strings.Repeat("x", 40)))
-	}
-	expression := `u("resolution") == "` + enums[0] + `" ? tier("a", u("seconds") * 0.04) : tier("b", u("seconds") * 0.08)`
-	rows := []model.Pricing{{
-		ModelName:              "wan-like",
-		EnableGroup:            []string{"default"},
-		SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI},
-		BillingMode:            "tiered_expr",
-		BillingExpr:            expression,
-		BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
-			"resolution": {Enum: enums},
-			"seconds":    {Type: "number", Unit: "second"},
-		},
-	}}
-	// 不带价格时这一条本身必须合法，否则这条用例测的是别的东西。
-	bare := dto.LlmModelInventoryEntry{ModelName: "wan-like", BillingFacts: dto.LlmModelBillingFacts{BillingMode: "tiered_expr", BillingExpr: expression}}
-	require.False(t, bare.ExceedsModelBytes())
-
-	inventory, err := buildModelInventory(rows, sampleVendors(), sampleEndpoints(), map[string]float64{"default": 180}, time.Unix(1700000000, 0))
-	require.NoError(t, err, "积分价超限不能让整次库存构建失败")
-	require.Len(t, inventory.Models, 1)
-	assert.Nil(t, inventory.Models[0].CreditPrice)
-	_, encodeErr := inventory.EncodeResourceBounded()
-	assert.NoError(t, encodeErr)
 }
 
 // 库存是**完整**库存：不按可用分组裁剪，也不丢掉当前登录用户看不到的模型。
