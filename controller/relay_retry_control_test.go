@@ -188,12 +188,15 @@ func TestResponsesHTTPFailoverOnUpstreamAccountArrearage(t *testing.T) {
 		withBackup      bool
 		retries         int
 		wantStatus      int
+		transient       bool // 瞬时生成故障：错误文案原样保留，不适用欠费的脱敏断言
 	}{
-		{"结构化百炼错误切换渠道", `{"error":{"code":"Arrearage","message":"Account is past due"},"request_id":"` + providerID + `"}`, true, true, 1, http.StatusOK},
-		{"代理只保留百炼文案时切换渠道", `{"error":{"code":"bad_response_status_code","message":"Access denied, please make sure your account is in good standing. For details, see: https://help.aliyun.com/zh/model-studio/error-code#overdue-payment"},"request_id":"` + providerID + `"}`, false, true, 1, http.StatusOK},
-		{"无后备时返回服务不可用", `{"code":"Arrearage","message":"Account is past due","request_id":"` + providerID + `"}`, false, false, 1, http.StatusServiceUnavailable},
-		{"零重试预算时返回服务不可用", `{"code":"Arrearage","message":"Account is past due","request_id":"` + providerID + `"}`, true, true, 0, http.StatusServiceUnavailable},
-		{"普通参数错误维持原错误", `{"error":{"code":"InvalidParameter","message":"unsupported input"}}`, false, true, 1, http.StatusBadRequest},
+		{"结构化百炼错误切换渠道", `{"error":{"code":"Arrearage","message":"Account is past due"},"request_id":"` + providerID + `"}`, true, true, 1, http.StatusOK, false},
+		{"代理只保留百炼文案时切换渠道", `{"error":{"code":"bad_response_status_code","message":"Access denied, please make sure your account is in good standing. For details, see: https://help.aliyun.com/zh/model-studio/error-code#overdue-payment"},"request_id":"` + providerID + `"}`, false, true, 1, http.StatusOK, false},
+		{"无后备时返回服务不可用", `{"code":"Arrearage","message":"Account is past due","request_id":"` + providerID + `"}`, false, false, 1, http.StatusServiceUnavailable, false},
+		{"零重试预算时返回服务不可用", `{"code":"Arrearage","message":"Account is past due","request_id":"` + providerID + `"}`, true, true, 0, http.StatusServiceUnavailable, false},
+		{"普通参数错误维持原错误", `{"error":{"code":"InvalidParameter","message":"unsupported input"}}`, false, true, 1, http.StatusBadRequest, false},
+		{"上游400生成失败切换渠道", `{"error":{"message":"生成失败，请稍后重试 (request id: gen-1)","type":"invalid_request_error","param":"","code":"400"}}`, true, true, 1, http.StatusOK, true},
+		{"上游400生成失败零重试预算维持原错误", `{"error":{"message":"生成失败，请稍后重试 (request id: gen-1)","type":"invalid_request_error","param":"","code":"400"}}`, true, true, 0, http.StatusBadRequest, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
@@ -258,9 +261,17 @@ func TestResponsesHTTPFailoverOnUpstreamAccountArrearage(t *testing.T) {
 				assert.NotContains(t, string(body), "Account is past due")
 			case http.StatusBadRequest:
 				assert.Zero(t, backupCalls.Load())
-				assert.Contains(t, string(body), "unsupported input")
+				if tc.transient {
+					assert.Contains(t, string(body), "生成失败，请稍后重试")
+				} else {
+					assert.Contains(t, string(body), "unsupported input")
+				}
 			}
-			if tc.wantStatus != http.StatusBadRequest {
+			if tc.transient {
+				var entry model.Log
+				require.NoError(t, model.LOG_DB.Where("channel_id = ? AND type = ?", fixture.channel.Id, model.LogTypeError).First(&entry).Error)
+				assert.Contains(t, entry.Content, "生成失败，请稍后重试")
+			} else if tc.wantStatus != http.StatusBadRequest {
 				var entry model.Log
 				require.NoError(t, model.LOG_DB.Where("channel_id = ? AND type = ?", fixture.channel.Id, model.LogTypeError).First(&entry).Error)
 				assert.Contains(t, entry.Other, providerID)

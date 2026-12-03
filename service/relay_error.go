@@ -48,14 +48,15 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if retryTimes <= 0 {
 		return PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
 	}
-	if err.GetErrorCode() == ErrorCodeUpstreamAccountUnavailable && c.Request != nil && c.Request.Method == http.MethodPost {
+	errorCode := err.GetErrorCode()
+	if (errorCode == ErrorCodeUpstreamAccountUnavailable || errorCode == ErrorCodeUpstreamGenerationFailed) && c.Request != nil && c.Request.Method == http.MethodPost {
 		if _, pinned, _ := GetChannelConstraints(c).ResolvedPin(); pinned {
 			return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
 		}
-		// 欠费是上游明确拒绝，文本推理可以在另一渠道重新发起。
+		// 欠费与瞬时生成故障都是上游明确拒绝，文本推理可以在另一渠道重新发起。
 		switch c.Request.URL.Path {
 		case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/responses/compact":
-			return PolicyDecision{Action: "retry", Reason: string(ErrorCodeUpstreamAccountUnavailable), Source: "system"}
+			return PolicyDecision{Action: "retry", Reason: string(errorCode), Source: "system"}
 		}
 	}
 	code := err.StatusCode

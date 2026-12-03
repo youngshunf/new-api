@@ -285,7 +285,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
-		if decision.Reason == string(service.ErrorCodeUpstreamAccountUnavailable) {
+		if decision.Reason == string(service.ErrorCodeUpstreamAccountUnavailable) || decision.Reason == string(service.ErrorCodeUpstreamGenerationFailed) {
 			if relayInfo.HasSendResponse() {
 				decision = service.PolicyDecision{Action: "stop", Reason: "response_already_started", Source: "system"}
 			} else {

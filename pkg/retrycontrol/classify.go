@@ -128,6 +128,7 @@ var reasonByErrorCode = map[string]Reason{
 	"read_response_body_failed":      ReasonUpstreamUnavailable,
 	"copy_response_body_failed":      ReasonUpstreamUnavailable,
 	"rate_limit_exceeded":            ReasonUpstreamRateLimited,
+	"upstream_generation_failed":     ReasonUpstreamUnavailable,
 
 	// 网关自身
 	"plugin_resource_busy":           ReasonLocalResourceBusy,

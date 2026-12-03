@@ -141,6 +141,29 @@ func TestRelayErrorHandlerIncludesProviderRequestID(t *testing.T) {
 	)
 }
 
+func TestRelayErrorHandlerMarksUpstreamGenerationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		wantCode types.ErrorCode
+	}{
+		{"结构化错误体", http.StatusBadRequest, `{"error":{"message":"生成失败，请稍后重试 (request id: r1)","type":"invalid_request_error","code":"400"}}`, ErrorCodeUpstreamGenerationFailed},
+		{"扁平错误体", http.StatusBadRequest, `{"message":"生成失败，请稍后重试"}`, ErrorCodeUpstreamGenerationFailed},
+		{"其余400仍是请求错误", http.StatusBadRequest, `{"error":{"message":"unsupported input","type":"invalid_request_error","code":"400"}}`, types.ErrorCode("400")},
+		{"非400同文案不改码", http.StatusInternalServerError, `{"error":{"message":"生成失败，请稍后重试","type":"server_error","code":"500"}}`, types.ErrorCode("500")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}
+
+			newAPIError := RelayErrorHandler(context.Background(), resp, false)
+
+			require.NotNil(t, newAPIError)
+			require.Equal(t, tc.wantCode, newAPIError.GetErrorCode())
+		})
+	}
+}
+
 func TestRelayErrorHandlerKeepsInvalidJSONBodyInDebugLog(t *testing.T) {
 	withDebugEnabled(t, true)
 

@@ -20,6 +20,10 @@ import (
 
 const ErrorCodeUpstreamAccountUnavailable types.ErrorCode = "upstream_account_unavailable"
 
+// ErrorCodeUpstreamGenerationFailed 标记上游以 400 返回的瞬时生成故障。
+// 上游文案自己要求重试，不是请求参数有误，网关据此换渠道重发。
+const ErrorCodeUpstreamGenerationFailed types.ErrorCode = "upstream_generation_failed"
+
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
 	return &taskdto.MidjourneyResponse{
 		Code:        code,
@@ -134,6 +138,8 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 			if isBailianArrearage(resp.StatusCode, oaiError.Code, oaiError.Message) ||
 				(resp.StatusCode == http.StatusBadRequest && errResponse.Code == "Arrearage") {
 				oaiError.Code = string(ErrorCodeUpstreamAccountUnavailable)
+			} else if isUpstreamGenerationFailure(resp.StatusCode, oaiError.Message) {
+				oaiError.Code = string(ErrorCodeUpstreamGenerationFailed)
 			}
 			oaiError.Message = withProviderRequestID(oaiError.Message, providerRequestID)
 			newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
@@ -152,6 +158,8 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	code := types.ErrorCodeBadResponseStatusCode
 	if isBailianArrearage(resp.StatusCode, errResponse.Code, message) {
 		code = ErrorCodeUpstreamAccountUnavailable
+	} else if isUpstreamGenerationFailure(resp.StatusCode, message) {
+		code = ErrorCodeUpstreamGenerationFailed
 	}
 	newApiErr = types.NewOpenAIError(errors.New(message), code, resp.StatusCode)
 	if showBodyWhenFail {
@@ -168,6 +176,12 @@ func isBailianArrearage(status int, code any, message string) bool {
 	return code == "Arrearage" ||
 		(strings.HasPrefix(message, "Access denied, please make sure your account is in good standing.") &&
 			strings.Contains(message, "https://help.aliyun.com/zh/model-studio/error-code#overdue-payment"))
+}
+
+// isUpstreamGenerationFailure 识别 agnes 上游的瞬时生成故障：状态码 400 且文案以
+// 「生成失败，请稍后重试」开头。只认这一句，其余 400 仍按请求错误处理。
+func isUpstreamGenerationFailure(status int, message string) bool {
+	return status == http.StatusBadRequest && strings.HasPrefix(message, "生成失败，请稍后重试")
 }
 
 func normalizedProviderRequestID(requestID string) string {
