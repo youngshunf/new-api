@@ -226,7 +226,7 @@ export const meta = {
     en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
     zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
   },
-  version: "1.5.1",
+  version: "1.6.0",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
@@ -841,6 +841,68 @@ function videoSize(value) {
   throw new Error("invalid size: " + size);
 }
 
+// /v1/videos canonical 音频驱动生视频（generation_mode=audio_to_video）只收这些顶层字段，混入其它字段即拒绝。
+const AUDIO_TO_VIDEO_FIELDS = ["model", "prompt", "seconds", "size", "generation_mode", "first_frame", "driving_audio"];
+// canonical size 只取输出档位（画幅跟随首帧），表外一律拒绝；480P 取百炼自己的 480P 尺寸。
+const AUDIO_TO_VIDEO_SIZES = {
+  "832x480": "480P",
+  "480x832": "480P",
+  "1280x720": "720P",
+  "720x1280": "720P",
+  "1920x1080": "1080P",
+  "1080x1920": "1080P",
+};
+
+// 只有驱动音频语义的模型能接音频驱动生视频：wan2.7-i2v 的 driving_audio（media）与
+// wan2.2-s2v（speech）。wan3.0（all）会把 audio_url 当参考音色做零样本克隆，不能借道。
+function drivesWithAudio(profile) {
+  return profile.kind === "media" || profile.kind === "speech";
+}
+
+// canonical 音频驱动生视频请求翻译成模型现有的原生字段：wan2.7-i2v 为 media 首帧加驱动音频，
+// wan2.2-s2v 为 image_url 加 audio_url；size 换 resolution、seconds 换 duration。
+// build、用量估算与 action 都从翻译结果走原生路径；全部校验在建单前完成。
+function audioToVideoRequest(req, model) {
+  for (const key of Object.keys(req)) {
+    if (!AUDIO_TO_VIDEO_FIELDS.includes(key)) throw new Error("generation_mode cannot be combined with " + key);
+  }
+  if (req.generation_mode !== "audio_to_video") throw new Error("generation_mode must be audio_to_video");
+  const profile = modelProfile(model);
+  if (!drivesWithAudio(profile)) throw new Error(model + " does not support audio_to_video");
+  if (typeof req.prompt !== "string" || !req.prompt.trim()) throw new Error("prompt is required");
+  const urls = {};
+  for (const key of ["first_frame", "driving_audio"]) {
+    if (typeof req[key] !== "string" || !/^https:\/\/\S+$/i.test(req[key].trim())) throw new Error(key + " must be an https URL");
+    urls[key] = req[key].trim();
+  }
+  const body = { generation_mode: "audio_to_video", prompt: req.prompt };
+  if (profile.kind === "media") {
+    body.media = [
+      { type: "first_frame", url: urls.first_frame },
+      { type: "driving_audio", url: urls.driving_audio },
+    ];
+  } else {
+    body.image_url = urls.first_frame;
+    body.audio_url = urls.driving_audio;
+  }
+  if (req.size !== undefined) {
+    const resolution = typeof req.size === "string" ? AUDIO_TO_VIDEO_SIZES[req.size.trim().toLowerCase()] : undefined;
+    if (!resolution || !profile.resolutions.includes(resolution)) {
+      const sizes = Object.keys(AUDIO_TO_VIDEO_SIZES).filter((size) => profile.resolutions.includes(AUDIO_TO_VIDEO_SIZES[size]));
+      throw new Error(model + " size must be one of " + sizes.join(", "));
+    }
+    body.resolution = resolution;
+  }
+  // 时长范围沿用 convert 的模型约束（wan2.7-i2v 2..15，wan2.2-s2v 小于 20 秒且跟随音频）。
+  if (req.seconds !== undefined) {
+    const raw = typeof req.seconds === "string" ? req.seconds.trim() : req.seconds;
+    const seconds = typeof raw === "number" || /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isInteger(seconds) || seconds <= 0) throw new Error("seconds must be a positive integer");
+    body.duration = seconds;
+  }
+  return body;
+}
+
 function videoAction(req) {
   const input = objectValue((req.metadata || {}).input, "metadata.input");
   for (const source of [req, input]) {
@@ -862,6 +924,11 @@ function convert(ctx) {
   const profile = modelProfile(upstreamModel);
   const metadata = objectValue(req.metadata, "metadata");
   if (metadata.model !== undefined && metadata.model !== upstreamModel) throw new Error("can't change model with metadata");
+  // decode 按客户端模型翻译了音频驱动生视频；渠道映射可能换了上游模型，这里按实际上游再核一次。
+  if (req.generation_mode !== undefined) {
+    if (req.generation_mode !== "audio_to_video") throw new Error("generation_mode must be audio_to_video");
+    if (!drivesWithAudio(profile)) throw new Error(upstreamModel + " does not support audio_to_video");
+  }
   const input = {};
   for (const key of ["prompt", "negative_prompt", "img_url", "image_url", "first_frame_url", "last_frame_url", "audio_url", "template", "media"]) {
     if (req[key] !== undefined) input[key] = req[key];
@@ -1098,7 +1165,8 @@ export function buildSubmitRequest(ctx) {
     method: "POST",
     headers: dashScopeHeaders(ctx, true),
     body: body,
-    action: videoAction(body.input),
+    // convert 已核过 generation_mode 只能是 audio_to_video。
+    action: ctx.requestBody.generation_mode !== undefined ? "audio_to_video" : videoAction(body.input),
   };
 }
 
@@ -1641,6 +1709,12 @@ export const protocols = {
         }
       } else throw new Error("JSON or multipart body required");
       if (!req || typeof req !== "object" || Array.isArray(req)) throw new Error("request body must be an object");
+      // canonical 音频驱动生视频：generation_mode 与首帧、驱动音频 URL 都在 JSON 顶层。
+      if (Object.prototype.hasOwnProperty.call(req, "generation_mode")) {
+        if (ctx.body.kind !== "json") throw new Error("generation_mode requires a JSON body with first_frame and driving_audio URLs");
+        const requestBody = Object.assign(audioToVideoRequest(req, ctx.upstreamModel || ctx.model), { model: ctx.model });
+        return { kind: "submit", model: ctx.model, action: "audio_to_video", requestBody: requestBody };
+      }
       if (req.images !== undefined && !Array.isArray(req.images)) throw new Error("images must be an array");
       const requestBody = normalizeRequest(Object.assign({}, req, { model: ctx.model }));
       // native records what a native client asked for; clients of this protocol cannot set it.

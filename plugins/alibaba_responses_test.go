@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -1581,5 +1582,256 @@ func TestAlibabaOpenAIImageCountDerivationAndRender(t *testing.T) {
 		assert.Equal(t, map[string]any{"b64_json": "QUFB"}, data[1])
 		// metadata keeps the upstream body so clients still see DashScope usage.
 		assert.Equal(t, float64(2), rendered["metadata"].(map[string]any)["usage"].(map[string]any)["image_count"])
+	})
+}
+
+// /v1/videos canonical 音频驱动生视频（generation_mode=audio_to_video）：decode 把首帧与驱动音频翻译成
+// 模型自己的原生字段，build、用量估算与 action 走同一条路径；所有拒绝都在请求校验阶段，任何上游请求之前。
+func TestAlibabaAudioToVideo(t *testing.T) {
+	plugin := newAlibabaPlugin(t)
+	const (
+		first = "https://cdn.example/singer.png"
+		audio = "https://cdn.example/song.mp3"
+	)
+	var upstreamHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	decode := func(t *testing.T, model string, body map[string]any) (map[string]any, error) {
+		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": model, "body": map[string]any{"kind": "json", "value": body},
+		})
+		if err != nil {
+			return nil, err
+		}
+		return alibabaObject(t, value), nil
+	}
+	newSubmission := func(model, upstream string, request any) (*taskplugin.TaskAdaptor, *gin.Context, *relaycommon.RelayInfo) {
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, UpstreamModelName: upstream},
+			OriginModelName: model,
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public", Action: "audio_to_video"},
+		}
+		adaptor := taskplugin.New(plugin)
+		adaptor.Init(info)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Set("task_request", request)
+		return adaptor, c, info
+	}
+	type submission struct {
+		body   map[string]any
+		facts  map[string]any
+		ratios map[string]float64
+		action string
+		url    string
+	}
+	// 按中继的顺序：解码客户端请求体，再校验、构建、估算用量与旧按次倍率。
+	submit := func(t *testing.T, model string, client map[string]any) submission {
+		t.Helper()
+		intent, err := decode(t, model, client)
+		require.NoError(t, err)
+		assert.Equal(t, "audio_to_video", intent["action"])
+		adaptor, c, info := newSubmission(model, model, intent["requestBody"])
+		info.Action = "" // action 由 build 决定，不靠预置值
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		reader, err := adaptor.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		encoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &body))
+		facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		ratios, err := adaptor.EstimateBillingValidated(c, info)
+		require.NoError(t, err)
+		url, err := adaptor.BuildRequestURL(info)
+		require.NoError(t, err)
+		return submission{body: body, facts: alibabaObject(t, facts), ratios: ratios, action: info.Action, url: url}
+	}
+	canonical := func(model string, extra map[string]any) map[string]any {
+		body := map[string]any{
+			"model":           model,
+			"prompt":          "女歌手站在雨夜街头对着镜头唱歌，镜头缓慢推近",
+			"generation_mode": "audio_to_video",
+			"first_frame":     first,
+			"driving_audio":   audio,
+		}
+		maps.Copy(body, extra)
+		return body
+	}
+
+	t.Run("wan2.7-i2v takes the first frame then the driving audio", func(t *testing.T) {
+		for _, tc := range []struct {
+			model      string
+			size       string
+			seconds    any
+			resolution string
+			duration   float64
+		}{
+			{"wan2.7-i2v", "1280x720", "9", "720P", 9},
+			{"wan2.7-i2v", "720x1280", float64(2), "720P", 2},
+			{"wan2.7-i2v", "1920x1080", float64(15), "1080P", 15},
+			{"wan2.7-i2v-2026-04-25", "1080x1920", "12", "1080P", 12},
+		} {
+			got := submit(t, tc.model, canonical(tc.model, map[string]any{"size": tc.size, "seconds": tc.seconds}))
+			assert.Equal(t, "audio_to_video", got.action, tc.model+" "+tc.size)
+			assert.Equal(t, server.URL+"/api/v1/services/aigc/video-generation/video-synthesis", got.url)
+			assert.Equal(t, tc.model, got.body["model"])
+			assert.Equal(t, map[string]any{
+				"prompt": "女歌手站在雨夜街头对着镜头唱歌，镜头缓慢推近",
+				"media": []any{
+					map[string]any{"type": "first_frame", "url": first},
+					map[string]any{"type": "driving_audio", "url": audio},
+				},
+			}, got.body["input"], tc.model+" "+tc.size)
+			parameters := got.body["parameters"].(map[string]any)
+			assert.Equal(t, tc.resolution, parameters["resolution"], tc.model+" "+tc.size)
+			assert.Equal(t, tc.duration, parameters["duration"], tc.model+" "+tc.size)
+			assert.NotContains(t, parameters, "size")
+			assert.NotContains(t, parameters, "ratio") // 画幅跟随首帧
+			// 测试网关对 wan2.7-i2v 按 resolution 与 seconds 的任务表达式计价，事实必须带上 size 取到的档位。
+			assert.Equal(t, map[string]any{"seconds": tc.duration, "resolution": tc.resolution}, got.facts, tc.model+" "+tc.size)
+			assert.Equal(t, map[string]float64{"seconds": tc.duration}, got.ratios, tc.model+" "+tc.size)
+		}
+	})
+
+	t.Run("wan2.2-s2v takes image_url and audio_url and follows the audio", func(t *testing.T) {
+		for _, tc := range []struct {
+			size       string
+			seconds    any
+			resolution string
+			ratio      float64
+		}{
+			{"720x1280", "12", "720P", 1.8},
+			{"1280x720", float64(19), "720P", 1.8},
+			{"832x480", nil, "480P", 1},
+		} {
+			extra := map[string]any{"size": tc.size}
+			if tc.seconds != nil {
+				extra["seconds"] = tc.seconds
+			}
+			got := submit(t, "wan2.2-s2v", canonical("wan2.2-s2v", extra))
+			assert.Equal(t, "audio_to_video", got.action, tc.size)
+			assert.Equal(t, server.URL+"/api/v1/services/aigc/image2video/video-synthesis", got.url)
+			assert.Equal(t, map[string]any{
+				"prompt":    "女歌手站在雨夜街头对着镜头唱歌，镜头缓慢推近",
+				"image_url": first,
+				"audio_url": audio,
+			}, got.body["input"], tc.size)
+			assert.Equal(t, map[string]any{"resolution": tc.resolution}, got.body["parameters"], tc.size)
+			// 时长跟随音频，预扣按插件现有的最长 20 秒，结算按上游实际秒数。
+			assert.Equal(t, map[string]any{"seconds": float64(20), "resolution": tc.resolution}, got.facts, tc.size)
+			assert.Equal(t, map[string]float64{"seconds": 20, "resolution-" + tc.resolution: tc.ratio}, got.ratios, tc.size)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		model   string
+		extra   map[string]any
+		drop    string
+		wantErr string
+	}{
+		{"missing first_frame", "wan2.7-i2v", nil, "first_frame", "first_frame must be an https URL"},
+		{"missing driving_audio", "wan2.7-i2v", nil, "driving_audio", "driving_audio must be an https URL"},
+		{"missing driving_audio on s2v", "wan2.2-s2v", nil, "driving_audio", "driving_audio must be an https URL"},
+		{"first_frame object", "wan2.7-i2v", map[string]any{"first_frame": map[string]any{"url": first}}, "", "first_frame must be an https URL"},
+		{"data URL audio", "wan2.7-i2v", map[string]any{"driving_audio": "data:audio/mp3;base64,AAAA"}, "", "driving_audio must be an https URL"},
+		{"no prompt", "wan2.7-i2v", nil, "prompt", "prompt is required"},
+		{"unknown mode", "wan2.7-i2v", map[string]any{"generation_mode": "lip_sync"}, "", "generation_mode must be audio_to_video"},
+		{"reference mode", "wan2.7-i2v", map[string]any{"generation_mode": "reference_to_video"}, "", "generation_mode must be audio_to_video"},
+		{"wan3.0 would take the audio as a voice reference", "wan3.0-video", nil, "", "wan3.0-video does not support audio_to_video"},
+		{"text-to-video model", "wan2.7-t2v", nil, "", "wan2.7-t2v does not support audio_to_video"},
+		{"image-to-video model", "wan2.6-i2v", nil, "", "wan2.6-i2v does not support audio_to_video"},
+		{"1080p on s2v", "wan2.2-s2v", map[string]any{"size": "1080x1920"}, "", "wan2.2-s2v size must be one of"},
+		{"480p on wan2.7-i2v", "wan2.7-i2v", map[string]any{"size": "832x480"}, "", "wan2.7-i2v size must be one of"},
+		{"square size", "wan2.7-i2v", map[string]any{"size": "960x960"}, "", "wan2.7-i2v size must be one of"},
+		{"fractional seconds", "wan2.7-i2v", map[string]any{"seconds": "8.5"}, "", "seconds must be a positive integer"},
+		{"negative seconds", "wan2.7-i2v", map[string]any{"seconds": float64(-1)}, "", "seconds must be a positive integer"},
+		{"metadata", "wan2.7-i2v", map[string]any{"metadata": map[string]any{"parameters": map[string]any{"resolution": "1080P"}}}, "", "generation_mode cannot be combined with metadata"},
+		{"images", "wan2.7-i2v", map[string]any{"images": []any{first}}, "", "generation_mode cannot be combined with images"},
+		{"image", "wan2.7-i2v", map[string]any{"image": first}, "", "generation_mode cannot be combined with image"},
+		{"input_reference", "wan2.7-i2v", map[string]any{"input_reference": first}, "", "generation_mode cannot be combined with input_reference"},
+		{"reference_images", "wan2.7-i2v", map[string]any{"reference_images": []any{first}}, "", "generation_mode cannot be combined with reference_images"},
+		{"reference_audios", "wan2.7-i2v", map[string]any{"reference_audios": []any{audio}}, "", "generation_mode cannot be combined with reference_audios"},
+		{"generate_audio", "wan2.7-i2v", map[string]any{"generate_audio": true}, "", "generation_mode cannot be combined with generate_audio"},
+		{"media", "wan2.7-i2v", map[string]any{"media": []any{map[string]any{"type": "first_frame", "url": first}}}, "", "generation_mode cannot be combined with media"},
+		{"audio_url", "wan2.2-s2v", map[string]any{"audio_url": audio}, "", "generation_mode cannot be combined with audio_url"},
+		{"img_url", "wan2.7-i2v", map[string]any{"img_url": first}, "", "generation_mode cannot be combined with img_url"},
+		{"image_url", "wan2.2-s2v", map[string]any{"image_url": first}, "", "generation_mode cannot be combined with image_url"},
+		{"first_frame_url", "wan2.7-i2v", map[string]any{"first_frame_url": first}, "", "generation_mode cannot be combined with first_frame_url"},
+		{"duration beside seconds", "wan2.7-i2v", map[string]any{"duration": float64(5)}, "", "generation_mode cannot be combined with duration"},
+		{"resolution beside size", "wan2.7-i2v", map[string]any{"resolution": "1080P"}, "", "generation_mode cannot be combined with resolution"},
+	} {
+		t.Run("decode rejects "+tc.name, func(t *testing.T) {
+			client := canonical(tc.model, tc.extra)
+			if tc.drop != "" {
+				delete(client, tc.drop)
+			}
+			_, err := decode(t, tc.model, client)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	// 时长上限沿用插件现有约束，在建单前的请求校验里拒绝。
+	for _, tc := range []struct {
+		model   string
+		seconds any
+		wantErr string
+	}{
+		{"wan2.7-i2v", "16", "wan2.7-i2v duration must be an integer between 2 and 15"},
+		{"wan2.7-i2v", float64(1), "wan2.7-i2v duration must be an integer between 2 and 15"},
+		{"wan2.2-s2v", "20", "wan2.2-s2v duration must be positive and less than 20 seconds"},
+	} {
+		t.Run("validation rejects "+tc.model+" seconds "+fmt.Sprint(tc.seconds), func(t *testing.T) {
+			intent, err := decode(t, tc.model, canonical(tc.model, map[string]any{"seconds": tc.seconds}))
+			require.NoError(t, err)
+			adaptor, c, info := newSubmission(tc.model, tc.model, intent["requestBody"])
+			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+			assert.True(t, taskErr.LocalError)
+			assert.Contains(t, taskErr.Message, tc.wantErr)
+		})
+	}
+
+	// 渠道把别名映射到其它模型时，build 按实际上游模型再核一次：wan3.0 会把 audio_url 当参考音色，不能借道。
+	for _, upstream := range []string{"wan3.0-video", "wan2.7-t2v"} {
+		t.Run("validation rejects a mapping to "+upstream, func(t *testing.T) {
+			intent, err := decode(t, "wan2.2-s2v", canonical("wan2.2-s2v", map[string]any{"size": "720x1280"}))
+			require.NoError(t, err)
+			adaptor, c, info := newSubmission("wan2.2-s2v", upstream, intent["requestBody"])
+			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+			assert.True(t, taskErr.LocalError)
+			assert.Contains(t, taskErr.Message, upstream+" does not support audio_to_video")
+		})
+	}
+
+	t.Run("multipart cannot carry generation_mode", func(t *testing.T) {
+		_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan2.7-i2v", "body": map[string]any{"kind": "multipart", "fields": map[string]any{
+				"model": []any{"wan2.7-i2v"}, "prompt": []any{"a singer"}, "generation_mode": []any{"audio_to_video"},
+				"image": []any{first}, "audio_url": []any{audio},
+			}, "files": []any{}},
+		})
+		require.ErrorContains(t, err, "generation_mode requires a JSON body")
+	})
+
+	assert.Zero(t, upstreamHits.Load())
+
+	t.Run("requests without generation_mode keep the image-to-video mapping", func(t *testing.T) {
+		intent, err := decode(t, "wan2.7-i2v", map[string]any{"model": "wan2.7-i2v", "prompt": "a singer", "image": first, "audio_url": audio, "seconds": "5"})
+		require.NoError(t, err)
+		assert.Equal(t, "image_to_video", intent["action"])
+		adaptor, c, info := newSubmission("wan2.7-i2v", "wan2.7-i2v", intent["requestBody"])
+		info.Action = ""
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		assert.Equal(t, "image_to_video", info.Action)
 	})
 }
