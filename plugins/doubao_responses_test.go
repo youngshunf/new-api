@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -1234,5 +1235,246 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 		_, err = call([]string{"parseSubmitResponse"}, map[string]any{"upstreamModel": lite, "publicTaskId": "task_public", "requestBody": synchronous["requestBody"]},
 			map[string]any{"body": map[string]any{"error": map[string]any{"code": "AuthenticationError", "message": "the API key is invalid"}}})
 		require.ErrorContains(t, err, "AuthenticationError: the API key is invalid")
+	})
+}
+
+// /v1/videos canonical 参考图生视频（出现 generation_mode）：参考 URL 按客户端顺序成为方舟 content，
+// size、seconds 换成 ratio、resolution、duration；所有拒绝都发生在请求校验阶段，任何上游请求之前。
+func TestDoubaoReferenceToVideo(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const (
+		pro15  = "doubao-seedance-1-5-pro-251215"
+		v20    = "doubao-seedance-2-0-260128"
+		fast20 = "doubao-seedance-2-0-fast-260128"
+		v25    = "doubao-seedance-2-5-260628"
+	)
+	var upstreamHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	decode := func(t *testing.T, model string, body map[string]any) (map[string]any, error) {
+		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": model, "body": map[string]any{"kind": "json", "value": body},
+		})
+		if err != nil {
+			return nil, err
+		}
+		return alibabaObject(t, value), nil
+	}
+	newSubmission := func(model string, request any) (*taskplugin.TaskAdaptor, *gin.Context, *relaycommon.RelayInfo) {
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, UpstreamModelName: model},
+			OriginModelName: model,
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public", Action: "reference_to_video"},
+		}
+		adaptor := taskplugin.New(plugin)
+		adaptor.Init(info)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Set("task_request", request)
+		return adaptor, c, info
+	}
+	// 按中继的顺序解码客户端请求体，再校验、构建并估算用量。
+	submit := func(t *testing.T, model string, client map[string]any) (map[string]any, map[string]any, string) {
+		t.Helper()
+		intent, err := decode(t, model, client)
+		require.NoError(t, err)
+		assert.Equal(t, "reference_to_video", intent["action"])
+		adaptor, c, info := newSubmission(model, intent["requestBody"])
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		reader, err := adaptor.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		encoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &body))
+		facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		return body, alibabaObject(t, facts), info.Action
+	}
+	canonical := func(model string, extra map[string]any) map[string]any {
+		body := map[string]any{
+			"model":            model,
+			"prompt":           "图片1的女人对图片2的男人说：“你今天必须给我一个答案。”音色用音频1",
+			"generation_mode":  "reference_to_video",
+			"reference_images": []any{"https://cdn.example/z-woman.png", "https://cdn.example/a-man.png"},
+		}
+		maps.Copy(body, extra)
+		return body
+	}
+
+	t.Run("references reach Ark in the client's order", func(t *testing.T) {
+		body, facts, action := submit(t, v20, canonical(v20, map[string]any{
+			"reference_audios": []any{"https://cdn.example/voice-b.mp3", "https://cdn.example/voice-a.wav"},
+			"generate_audio":   true,
+			"seconds":          "8",
+			"size":             "720x1280",
+		}))
+		assert.Equal(t, "reference_to_video", action)
+		assert.Equal(t, map[string]any{
+			"model": v20,
+			"content": []any{
+				map[string]any{"type": "text", "text": "图片1的女人对图片2的男人说：“你今天必须给我一个答案。”音色用音频1"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://cdn.example/z-woman.png"}, "role": "reference_image"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://cdn.example/a-man.png"}, "role": "reference_image"},
+				map[string]any{"type": "audio_url", "audio_url": map[string]any{"url": "https://cdn.example/voice-b.mp3"}, "role": "reference_audio"},
+				map[string]any{"type": "audio_url", "audio_url": map[string]any{"url": "https://cdn.example/voice-a.wav"}, "role": "reference_audio"},
+			},
+			"generate_audio": true,
+			"ratio":          "9:16",
+			"resolution":     "720p",
+			"duration":       float64(8),
+		}, body)
+		// 720p 每秒预扣 1280 × 720 × 24 / 1024 = 21,600 tokens。
+		assert.Equal(t, map[string]any{"tokens": float64(8 * 21600), "resolution": "720p", "video_input": "none"}, facts)
+	})
+
+	// 方舟价目对 Seedance 2.x 只按输出分辨率与是否含视频输入分价，token 估算公式只计输入视频与输出时长
+	// （docs.volcengine.com/docs/82379/1544106）：有声无声、参考音频都不改变用量事实。
+	t.Run("audio output and reference audio do not change the facts", func(t *testing.T) {
+		_, silent, _ := submit(t, v20, canonical(v20, map[string]any{"generate_audio": false, "seconds": 5, "size": "1280x720"}))
+		_, voiced, _ := submit(t, v20, canonical(v20, map[string]any{
+			"generate_audio": true, "seconds": 5, "size": "1280x720",
+			"reference_audios": []any{"https://cdn.example/1.mp3", "https://cdn.example/2.mp3", "https://cdn.example/3.mp3"},
+		}))
+		assert.Equal(t, map[string]any{"tokens": float64(5 * 21600), "resolution": "720p", "video_input": "none"}, silent)
+		assert.Equal(t, silent, voiced)
+		schema, _ := plugin.Meta.UsageForModel(v20)
+		assert.NotContains(t, schema, "generate_audio")
+	})
+
+	t.Run("size and seconds map onto ratio, resolution and duration", func(t *testing.T) {
+		for _, tc := range []struct {
+			model        string
+			size         string
+			seconds      any
+			ratio        string
+			resolution   string
+			wantDuration any
+			wantTokens   float64
+		}{
+			{v20, "1080x1920", "4", "9:16", "1080p", float64(4), 4 * 48600},
+			{v20, "1920x1080", float64(15), "16:9", "1080p", float64(15), 15 * 48600},
+			{v20, "1280x720", "-1", "16:9", "720p", float64(-1), 15 * 21600},
+			{fast20, "854x480", "6", "16:9", "480p", float64(6), 6 * 9607.5},
+			{fast20, "480x854", nil, "9:16", "480p", nil, 15 * 9607.5},
+			{v25, "720x1280", "30", "9:16", "720p", float64(30), 30 * 21600},
+		} {
+			extra := map[string]any{"size": tc.size}
+			if tc.seconds != nil {
+				extra["seconds"] = tc.seconds
+			}
+			body, facts, _ := submit(t, tc.model, canonical(tc.model, extra))
+			assert.Equal(t, tc.ratio, body["ratio"], tc.model+" "+tc.size)
+			assert.Equal(t, tc.resolution, body["resolution"], tc.model+" "+tc.size)
+			assert.Equal(t, tc.wantDuration, body["duration"], tc.model+" "+tc.size)
+			assert.Equal(t, tc.resolution, facts["resolution"], tc.model+" "+tc.size)
+			assert.InDelta(t, tc.wantTokens, facts["tokens"], 1e-6, tc.model+" "+tc.size)
+		}
+		// 旧按次计价读 canonical size 对应的档位。
+		intent, err := decode(t, v20, canonical(v20, map[string]any{"size": "1080x1920", "seconds": "5"}))
+		require.NoError(t, err)
+		adaptor, c, info := newSubmission(v20, intent["requestBody"])
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		ratios, err := adaptor.EstimateBillingValidated(c, info)
+		require.NoError(t, err)
+		assert.InDelta(t, 51.0/46.0, ratios["video_input_ratio"], 1e-9)
+	})
+
+	tooMany := func(count int, ext string) []any {
+		urls := make([]any, count)
+		for i := range count {
+			urls[i] = fmt.Sprintf("https://cdn.example/%d.%s", i, ext)
+		}
+		return urls
+	}
+	for _, tc := range []struct {
+		name    string
+		model   string
+		extra   map[string]any
+		drop    string
+		wantErr string
+	}{
+		{"metadata", v20, map[string]any{"metadata": map[string]any{"resolution": "720p"}}, "", "generation_mode cannot be combined with metadata"},
+		{"images", v20, map[string]any{"images": []any{"https://cdn.example/f.png"}}, "", "generation_mode cannot be combined with images"},
+		{"image", v20, map[string]any{"image": "https://cdn.example/f.png"}, "", "generation_mode cannot be combined with image"},
+		{"input_reference", v20, map[string]any{"input_reference": "https://cdn.example/f.png"}, "", "generation_mode cannot be combined with input_reference"},
+		{"vendorBody", v20, map[string]any{"vendorBody": map[string]any{"content": []any{}}}, "", "generation_mode cannot be combined with vendorBody"},
+		{"first frame mode", v20, map[string]any{"generation_mode": "first_frame_to_video"}, "", "generation_mode must be reference_to_video"},
+		{"unknown mode", v20, map[string]any{"generation_mode": "omni"}, "", "generation_mode must be reference_to_video"},
+		{"no reference images", v20, map[string]any{"reference_images": []any{}}, "", "reference_images must contain 1 to 9 URLs"},
+		{"ten reference images", v20, map[string]any{"reference_images": tooMany(10, "png")}, "", "reference_images must contain 1 to 9 URLs"},
+		{"audio without images", v20, map[string]any{"reference_audios": []any{"https://cdn.example/v.mp3"}}, "reference_images", "reference_images must be an array of https URLs"},
+		{"four reference audios", v20, map[string]any{"reference_audios": tooMany(4, "mp3")}, "", "reference_audios must contain 0 to 3 URLs"},
+		{"plain http image", v20, map[string]any{"reference_images": []any{"http://cdn.example/a.png"}}, "", "reference_images[0] must be an https URL"},
+		{"image object", v20, map[string]any{"reference_images": []any{map[string]any{"url": "https://cdn.example/a.png"}}}, "", "reference_images[0] must be an https URL"},
+		{"data URL audio", v20, map[string]any{"reference_audios": []any{"data:audio/mp3;base64,AAAA"}}, "", "reference_audios[0] must be an https URL"},
+		{"Seedance 1.5 pro", pro15, nil, "", pro15 + " does not support reference_to_video"},
+		{"unlisted size", v20, map[string]any{"size": "1024x1024"}, "", "size must be one of"},
+		{"1080p on fast", fast20, map[string]any{"size": "1080x1920"}, "", fast20 + " resolution must be one of 480p, 720p"},
+		{"three seconds", v20, map[string]any{"seconds": "3"}, "", v20 + " seconds must be -1 or an integer from 4 to 15"},
+		{"past the longest duration", v20, map[string]any{"seconds": float64(16)}, "", v20 + " seconds must be -1 or an integer from 4 to 15"},
+		{"fractional seconds", v20, map[string]any{"seconds": "8.5"}, "", v20 + " seconds must be -1 or an integer from 4 to 15"},
+		{"generate_audio as text", v20, map[string]any{"generate_audio": "true"}, "", "generate_audio must be a boolean"},
+		{"no prompt", v20, nil, "prompt", "prompt is required"},
+	} {
+		t.Run("rejects "+tc.name+" before any upstream request", func(t *testing.T) {
+			client := canonical(tc.model, tc.extra)
+			if tc.drop != "" {
+				delete(client, tc.drop)
+			}
+			_, err := decode(t, tc.model, client)
+			require.ErrorContains(t, err, tc.wantErr)
+
+			// 中继发送前的请求校验：即使这样的请求体到了驱动层，也在那里被拒，上游零请求。
+			adaptor, c, info := newSubmission(tc.model, client)
+			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+			assert.True(t, taskErr.LocalError)
+			assert.Contains(t, taskErr.Message, tc.wantErr)
+			assert.Zero(t, upstreamHits.Load())
+		})
+	}
+
+	t.Run("multipart cannot carry generation_mode", func(t *testing.T) {
+		_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": v20, "body": map[string]any{"kind": "multipart", "fields": map[string]any{
+				"model": []any{v20}, "prompt": []any{"a cat"}, "generation_mode": []any{"reference_to_video"},
+			}, "files": []any{}},
+		})
+		require.ErrorContains(t, err, "generation_mode requires a JSON body with reference URLs")
+	})
+
+	t.Run("requests without generation_mode keep their mapping", func(t *testing.T) {
+		intent, err := decode(t, v20, map[string]any{
+			"model": v20, "prompt": "a cat", "seconds": float64(5),
+			"images":   []any{"https://cdn.example/frame.png"},
+			"metadata": map[string]any{"resolution": "720p", "content": []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/in.mp4"}}}},
+		})
+		require.NoError(t, err)
+		adaptor, c, info := newSubmission(v20, intent["requestBody"])
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		assert.Equal(t, "image_to_video", info.Action)
+		reader, err := adaptor.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		encoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &body))
+		assert.Equal(t, map[string]any{
+			"model":      v20,
+			"resolution": "720p",
+			"duration":   float64(5),
+			"content": []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://cdn.example/frame.png"}},
+				map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/in.mp4"}},
+				map[string]any{"type": "text", "text": "a cat"},
+			},
+		}, body)
+		assert.Zero(t, upstreamHits.Load(), "validation never contacts the upstream")
 	})
 }

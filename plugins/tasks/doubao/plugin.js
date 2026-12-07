@@ -5,20 +5,37 @@
 // separately) and whether audio output is priced separately (Seedance 1.5 pro;
 // generate_audio defaults to true). Seedance 1.0 lite is no longer listed and
 // keeps the 1.0 pro tiers.
+// referenceToVideo：该模型接受参考图与参考音频（Seedance 2.x 全能参考）。
 const VIDEO_MODELS = {
   "doubao-seedance-1-0-pro-250528": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 },
   "doubao-seedance-1-0-lite-t2v": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 },
   "doubao-seedance-1-0-lite-i2v": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 },
   "doubao-seedance-1-5-pro-251215": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12, audio: true },
-  "doubao-seedance-2-0-260128": { resolutions: ["480p", "720p", "1080p", "4k"], maxDuration: 15, videoInput: true },
-  "doubao-seedance-2-0-fast-260128": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
-  "doubao-seedance-2-0-mini-260615": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
-  "doubao-seedance-2-5-260628": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true },
+  "doubao-seedance-2-0-260128": { resolutions: ["480p", "720p", "1080p", "4k"], maxDuration: 15, videoInput: true, referenceToVideo: true },
+  "doubao-seedance-2-0-fast-260128": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true, referenceToVideo: true },
+  "doubao-seedance-2-0-mini-260615": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true, referenceToVideo: true },
+  "doubao-seedance-2-5-260628": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true, referenceToVideo: true },
 };
 // Every Ark resolution tier; an endpoint ID reached through channel mapping
 // without a declared profile keeps them all and the longest Seedance duration.
 const SEEDANCE_RESOLUTIONS = ["480p", "720p", "1080p", "4k"];
-const DEFAULT_VIDEO_PROFILE = { resolutions: SEEDANCE_RESOLUTIONS, maxDuration: 30, videoInput: true };
+const DEFAULT_VIDEO_PROFILE = { resolutions: SEEDANCE_RESOLUTIONS, maxDuration: 30, videoInput: true, referenceToVideo: true };
+// /v1/videos canonical 参考图生视频的上限，取自方舟「创建视频生成任务」：参考图 1..9 张
+// （2.0 系列上限，2.5 也按此收），参考音频 0..3 段，时长 4 秒到模型最长或 -1。
+const SEEDANCE_REFERENCE_IMAGES = 9;
+const SEEDANCE_REFERENCE_AUDIOS = 3;
+const SEEDANCE_REFERENCE_MIN_DURATION = 4;
+// canonical 请求可用的 size 与对应的方舟 ratio、resolution；表外一律拒绝。
+const SEEDANCE_REFERENCE_SIZES = {
+  "720x1280": { ratio: "9:16", resolution: "720p" },
+  "1280x720": { ratio: "16:9", resolution: "720p" },
+  "1080x1920": { ratio: "9:16", resolution: "1080p" },
+  "1920x1080": { ratio: "16:9", resolution: "1080p" },
+  "480x854": { ratio: "9:16", resolution: "480p" },
+  "854x480": { ratio: "16:9", resolution: "480p" },
+};
+// 其它 /v1/videos 请求形状的字段；canonical 请求与它们混传即拒绝。
+const NON_CANONICAL_VIDEO_FIELDS = ["metadata", "images", "image", "input_reference", "vendorBody"];
 
 // Protocol capabilities from the Ark image generation API reference, not prices.
 // presets: accepted `size` resolution tiers; minPixels/maxPixels bound `WxH` sizes.
@@ -325,7 +342,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.0",
+  version: "1.6.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -445,6 +462,53 @@ function videoResolution(ctx) {
   if (!profile.resolutions.includes(resolution))
     throw new Error(trimmed(ctx.upstreamModel || ctx.model) + " resolution must be one of " + profile.resolutions.join(", "));
   return resolution;
+}
+
+function referenceURLs(value, name, min, max) {
+  if (value === undefined && min === 0) return [];
+  if (!Array.isArray(value)) throw new Error(name + " must be an array of https URLs");
+  if (value.length < min || value.length > max) throw new Error(name + " must contain " + min + " to " + max + " URLs");
+  return value.map(function (url, index) {
+    if (typeof url !== "string" || !/^https:\/\/\S+$/i.test(url.trim())) throw new Error(name + "[" + index + "] must be an https URL");
+    return url.trim();
+  });
+}
+
+// canonical /v1/videos 参考图生视频请求（出现 generation_mode）对应的方舟请求体：
+// 先提示词，再参考图，再参考音频，各自保持客户端顺序（提示词按此称「图片N」「音频N」），不得重排。
+// 所有校验都在建单前完成，被拒的请求不触达上游、不预扣。
+function referenceVideoBody(req, profile, modelName) {
+  for (const key of NON_CANONICAL_VIDEO_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(req, key)) throw new Error("generation_mode cannot be combined with " + key);
+  }
+  if (req.generation_mode !== "reference_to_video") throw new Error("generation_mode must be reference_to_video");
+  if (!profile.referenceToVideo) throw new Error(modelName + " does not support reference_to_video");
+  if (typeof req.prompt !== "string" || !req.prompt.trim()) throw new Error("prompt is required");
+  const images = referenceURLs(req.reference_images, "reference_images", 1, SEEDANCE_REFERENCE_IMAGES);
+  const audios = referenceURLs(req.reference_audios, "reference_audios", 0, SEEDANCE_REFERENCE_AUDIOS);
+  const content = [{ type: "text", text: req.prompt }];
+  for (const url of images) content.push({ type: "image_url", image_url: { url: url }, role: "reference_image" });
+  for (const url of audios) content.push({ type: "audio_url", audio_url: { url: url }, role: "reference_audio" });
+  const body = { content: content };
+  if (req.generate_audio !== undefined) {
+    if (typeof req.generate_audio !== "boolean") throw new Error("generate_audio must be a boolean");
+    body.generate_audio = req.generate_audio;
+  }
+  if (req.size !== undefined) {
+    const size = typeof req.size === "string" ? SEEDANCE_REFERENCE_SIZES[req.size.trim().toLowerCase()] : undefined;
+    if (!size) throw new Error("size must be one of " + Object.keys(SEEDANCE_REFERENCE_SIZES).join(", "));
+    if (!profile.resolutions.includes(size.resolution)) throw new Error(modelName + " resolution must be one of " + profile.resolutions.join(", "));
+    body.ratio = size.ratio;
+    body.resolution = size.resolution;
+  }
+  if (req.seconds !== undefined) {
+    const raw = typeof req.seconds === "string" ? req.seconds.trim() : req.seconds;
+    const seconds = typeof raw === "number" || /^-?\d+$/.test(raw) ? Number(raw) : NaN;
+    if (seconds !== -1 && !(Number.isInteger(seconds) && seconds >= SEEDANCE_REFERENCE_MIN_DURATION && seconds <= profile.maxDuration))
+      throw new Error(modelName + " seconds must be -1 or an integer from " + SEEDANCE_REFERENCE_MIN_DURATION + " to " + profile.maxDuration);
+    body.duration = seconds;
+  }
+  return body;
 }
 
 // Max-pixel 16:9 dimensions per resolution tier. Used when ratio is absent or
@@ -845,6 +909,18 @@ export function buildSubmitRequest(ctx) {
     };
   }
   const req = ctx.requestBody;
+  if (req.generation_mode !== undefined) {
+    const body = referenceVideoBody(req, videoProfile(ctx), trimmed(ctx.upstreamModel || ctx.model));
+    body.model = ctx.upstreamModel || req.model;
+    return {
+      url: apiRoot(ctx) + "/api/v3/contents/generations/tasks",
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
+      body: body,
+      action: "reference_to_video",
+      rewriteModel: body.model,
+    };
+  }
   // Reject output tiers the model does not offer before any quota is reserved.
   videoResolution(ctx);
   if (req.vendorBody) {
@@ -951,7 +1027,9 @@ export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.vendorBody || req.metadata || {};
   if (ctx.usagePurpose === "billing_ratios") {
-    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
+    // canonical 请求只经 size 声明输出档位。
+    const resolution = req.generation_mode !== undefined && req.size !== undefined ? videoResolution(ctx) : metadata.resolution;
+    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, resolution, metadata.content);
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
   const profile = videoProfile(ctx);
@@ -1257,6 +1335,17 @@ protocols.openai_video = {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
       const req = ctx.body.value;
       const seconds = req.seconds === undefined ? req.duration : req.seconds;
+      // canonical 形状：generation_mode 与参考 URL 都在顶层。
+      if (Object.prototype.hasOwnProperty.call(req, "generation_mode")) {
+        const canonical = Object.assign({}, req, { model: ctx.model, seconds: seconds });
+        // 这里的模型可能是映射前的别名；buildSubmitRequest 按上游模型再校验一次。
+        referenceVideoBody(canonical, videoProfile(ctx), trimmed(ctx.upstreamModel || ctx.model));
+        const requestBody = { model: ctx.model };
+        for (const key of ["generation_mode", "prompt", "reference_images", "reference_audios", "generate_audio", "size", "seconds"]) {
+          if (canonical[key] !== undefined) requestBody[key] = canonical[key];
+        }
+        return { kind: "submit", model: ctx.model, action: "reference_to_video", requestBody: requestBody };
+      }
       if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
         throw new Error("seconds must be -1 or between 1 and 3600");
       const requestBody = Object.assign({}, req, { model: ctx.model });
@@ -1291,6 +1380,7 @@ protocols.openai_video = {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
       req.metadata = parsed;
     }
+    if (req.generation_mode !== undefined) throw new Error("generation_mode requires a JSON body with reference URLs");
     if ((ctx.body.files || []).length) throw new Error("Doubao requires image and video references to be URLs inside metadata.content");
     if (req.seconds !== undefined) req.seconds = Number(req.seconds);
     else if (req.duration !== undefined) req.seconds = Number(req.duration);
