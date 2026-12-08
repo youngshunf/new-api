@@ -296,6 +296,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		fast20 = "doubao-seedance-2-0-fast-260128"
 		mini20 = "doubao-seedance-2-0-mini-260615"
 		v25    = "doubao-seedance-2-5-260628"
+		flash  = "doubao-seedance-2-5-flash-261115"
 	)
 	families := []struct {
 		models      []string
@@ -305,7 +306,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{pro10, "doubao-seedance-1-0-lite-t2v", "doubao-seedance-1-0-lite-i2v"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens"}},
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{fast20, mini20, flash}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v25}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
@@ -361,6 +362,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			map[string]any{"tokens": float64(243000), "resolution": "1080p", "video_input": "none"}, ""},
 		{"mini reserves its highest tier when the resolution is left to Ark", mini20, map[string]any{},
 			map[string]any{"tokens": float64(108000), "resolution": "720p", "video_input": "none"}, ""},
+		{"2.5 flash rejects 1080p", flash, map[string]any{"metadata": map[string]any{"resolution": "1080p"}}, nil, flash + " resolution must be one of 480p, 720p"},
 		{"mini rejects 1080p", mini20, map[string]any{"metadata": map[string]any{"resolution": "1080p"}}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"mini rejects a 1080p size", mini20, map[string]any{"size": "1920x1080"}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"fast rejects 4k", fast20, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, fast20 + " resolution must be one of 480p, 720p"},
@@ -1247,6 +1249,7 @@ func TestDoubaoReferenceToVideo(t *testing.T) {
 		v20    = "doubao-seedance-2-0-260128"
 		fast20 = "doubao-seedance-2-0-fast-260128"
 		v25    = "doubao-seedance-2-5-260628"
+		flash  = "doubao-seedance-2-5-flash-261115"
 	)
 	var upstreamHits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1362,6 +1365,7 @@ func TestDoubaoReferenceToVideo(t *testing.T) {
 			{fast20, "854x480", "6", "16:9", "480p", float64(6), 6 * 9607.5},
 			{fast20, "480x854", nil, "9:16", "480p", nil, 15 * 9607.5},
 			{v25, "720x1280", "30", "9:16", "720p", float64(30), 30 * 21600},
+			{flash, "480x854", "30", "9:16", "480p", float64(30), 30 * 9607.5},
 		} {
 			extra := map[string]any{"size": tc.size}
 			if tc.seconds != nil {
@@ -1439,6 +1443,17 @@ func TestDoubaoReferenceToVideo(t *testing.T) {
 			assert.Zero(t, upstreamHits.Load())
 		})
 	}
+
+	// 旧按次计价：2.5 flash 含参考视频的 token 单价是不含时的 28/46。
+	t.Run("2.5 flash prices reference video at 28/46", func(t *testing.T) {
+		adaptor, c, info := newSubmission(flash, map[string]any{"model": flash, "prompt": "a cat", "seconds": float64(5), "metadata": map[string]any{
+			"resolution": "720p", "content": []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/in.mp4"}}},
+		}})
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		ratios, err := adaptor.EstimateBillingValidated(c, info)
+		require.NoError(t, err)
+		assert.InDelta(t, 28.0/46.0, ratios["video_input_ratio"], 1e-9)
+	})
 
 	t.Run("multipart cannot carry generation_mode", func(t *testing.T) {
 		_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
