@@ -122,6 +122,14 @@ const IMAGE_MODEL_SNAPSHOTS = [
   "qwen-image-edit-plus-2025-12-15",
   "qwen-image-edit-max-2026-01-16",
 ];
+// qwen-image 2.x 只认 size（上游忽略 aspect_ratio）：按百炼文生图文档的推荐分辨率换算。
+const QWEN_IMAGE2_SIZES = {
+  "1:1": "2048x2048",
+  "4:3": "2368x1728",
+  "3:4": "1728x2368",
+  "16:9": "2688x1536",
+  "9:16": "1536x2688",
+};
 const QWEN_IMAGE3_MODELS = ["qwen-image-3.0", "qwen-image-3.0-pro"];
 const Z_IMAGE_MODELS = ["z-image-turbo"];
 // Qwen-Image-3.0 usage: output_image_type / input_image_type switch to the
@@ -234,7 +242,7 @@ export const meta = {
     en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
     zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
   },
-  version: "1.7.0",
+  version: "1.8.0",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
@@ -1714,6 +1722,13 @@ export const protocols = {
         "is_sketch",
       ]) {
         if (Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
+      }
+      if (req.aspect_ratio !== undefined && modelKey(trimmed(ctx.upstreamModel) || model).startsWith("qwen-image-2.")) {
+        if (req.size !== undefined || objectValue(req.parameters, "parameters").size !== undefined)
+          throw new Error("aspect_ratio cannot be combined with size");
+        if (!Object.prototype.hasOwnProperty.call(QWEN_IMAGE2_SIZES, req.aspect_ratio))
+          throw new Error("aspect_ratio must be one of " + Object.keys(QWEN_IMAGE2_SIZES).join(", "));
+        requestBody.size = QWEN_IMAGE2_SIZES[req.aspect_ratio];
       }
       // Provider passthrough: the same parameters/input objects the DashScope API accepts.
       const metadata = {};

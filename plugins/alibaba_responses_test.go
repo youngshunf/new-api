@@ -1835,3 +1835,26 @@ func TestAlibabaAudioToVideo(t *testing.T) {
 		assert.Equal(t, "image_to_video", info.Action)
 	})
 }
+
+// qwen-image 2.x 只认 size（上游忽略 aspect_ratio）：按官方推荐分辨率换成 size，换不了就在建单前拒绝。
+func TestAlibabaOpenAIImageAspectRatio(t *testing.T) {
+	plugin := newAlibabaPlugin(t)
+	for ratio, size := range map[string]string{"9:16": "1536x2688", "16:9": "2688x1536", "3:4": "1728x2368"} {
+		intent, err := decodeAlibabaImage(t, plugin, "generate", map[string]any{"model": "qwen-image-2.1-pro", "prompt": "a cat", "aspect_ratio": ratio})
+		require.NoError(t, err)
+		assert.Equal(t, size, alibabaObject(t, intent["requestBody"])["size"], ratio)
+	}
+	for _, tc := range []struct {
+		message string
+		extra   map[string]any
+	}{
+		{"aspect_ratio cannot be combined with size", map[string]any{"aspect_ratio": "9:16", "size": "1024x1024"}},
+		{"aspect_ratio cannot be combined with size", map[string]any{"aspect_ratio": "9:16", "parameters": map[string]any{"size": "1024*1024"}}},
+		{"aspect_ratio must be one of", map[string]any{"aspect_ratio": "21:9"}},
+	} {
+		body := map[string]any{"model": "qwen-image-2.1-pro", "prompt": "a cat"}
+		maps.Copy(body, tc.extra)
+		_, err := decodeAlibabaImage(t, plugin, "generate", body)
+		require.ErrorContains(t, err, tc.message)
+	}
+}

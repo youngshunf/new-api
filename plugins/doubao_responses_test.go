@@ -1618,3 +1618,28 @@ func TestDoubaoNodeTextAndFirstFrame(t *testing.T) {
 		})
 	}
 }
+
+// Seedream 只认 size：OpenAI Images 请求的 aspect_ratio 按官方 2K 推荐像素值换成 size，换不了就在建单前拒绝。
+func TestDoubaoOpenAIImageAspectRatio(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	body := func(value map[string]any) map[string]any { return map[string]any{"kind": "json", "value": value} }
+	for model, ratios := range map[string]map[string]string{
+		"doubao-seedream-5-5-261028":       {"9:16": "1584x2816", "16:9": "2816x1584", "1:1": "2048x2048"},
+		"doubao-seedream-5-0-flash-260915": {"3:4": "1776x2368", "21:9": "3136x1344"},
+	} {
+		for ratio, size := range ratios {
+			intent, err := decodeDoubaoOpenAIImage(t, plugin, "generate", model, body(map[string]any{"prompt": "a cat", "aspect_ratio": ratio}))
+			require.NoError(t, err)
+			request := alibabaObject(t, intent["requestBody"])
+			assert.Equal(t, size, request["size"], model+" "+ratio)
+			assert.NotContains(t, request, "aspect_ratio")
+		}
+	}
+	for message, value := range map[string]map[string]any{
+		"aspect_ratio cannot be combined with size": {"prompt": "a cat", "aspect_ratio": "9:16", "size": "2K"},
+		"aspect_ratio must be one of":               {"prompt": "a cat", "aspect_ratio": "5:4"},
+	} {
+		_, err := decodeDoubaoOpenAIImage(t, plugin, "generate", "doubao-seedream-5-5-261028", body(value))
+		require.ErrorContains(t, err, message)
+	}
+}
