@@ -1493,3 +1493,128 @@ func TestDoubaoReferenceToVideo(t *testing.T) {
 		assert.Zero(t, upstreamHits.Load(), "validation never contacts the upstream")
 	})
 }
+
+// 节点经 /v1/videos 发的文生（JSON）与首帧（multipart 的 input_reference）请求：首帧、size、generate_audio
+// 都要到达方舟；做不到的组合在建单前 400，不静默丢字段。
+func TestDoubaoNodeTextAndFirstFrame(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const (
+		pro10 = "doubao-seedance-1-0-pro-250528"
+		pro15 = "doubao-seedance-1-5-pro-251215"
+		mini  = "doubao-seedance-2-0-mini-260615"
+		v25   = "doubao-seedance-2-5-260628"
+		frame = "https://cdn.example/first.png"
+	)
+	decode := func(model, kind string, payload map[string]any) (map[string]any, error) {
+		body := map[string]any{"kind": "json", "value": payload}
+		if kind == "multipart" {
+			fields := map[string]any{}
+			for key, value := range payload {
+				fields[key] = []any{value}
+			}
+			body = map[string]any{"kind": "multipart", "fields": fields, "files": []any{}}
+		}
+		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{"model": model, "body": body})
+		if err != nil {
+			return nil, err
+		}
+		return alibabaObject(t, value), nil
+	}
+	// 按中继的顺序校验、构建并估算用量。
+	submit := func(t *testing.T, model, kind string, client map[string]any) (map[string]any, map[string]any, string) {
+		t.Helper()
+		client["model"] = model
+		intent, err := decode(model, kind, client)
+		require.NoError(t, err)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: doubaoBaseURL, UpstreamModelName: model},
+			OriginModelName: model,
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
+		}
+		adaptor := taskplugin.New(plugin)
+		adaptor.Init(info)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Set("task_request", intent["requestBody"])
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		reader, err := adaptor.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		encoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &body))
+		facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		return body, alibabaObject(t, facts), info.Action
+	}
+
+	t.Run("text to video keeps size and generate_audio", func(t *testing.T) {
+		body, facts, action := submit(t, mini, "json", map[string]any{"prompt": "a cat", "seconds": "4", "size": "854x480", "generate_audio": false})
+		assert.Equal(t, "text_to_video", action)
+		assert.Equal(t, map[string]any{
+			"model": mini, "duration": float64(4), "resolution": "480p", "ratio": "16:9", "generate_audio": false,
+			"content": []any{map[string]any{"type": "text", "text": "a cat"}},
+		}, body)
+		assert.Equal(t, map[string]any{"tokens": 4 * 9607.5, "resolution": "480p", "video_input": "none"}, facts)
+
+		// 1.5 pro 有声无声分价，预扣事实要跟着 generate_audio。
+		_, facts, _ = submit(t, pro15, "json", map[string]any{"prompt": "a cat", "seconds": "5", "size": "1280x720", "generate_audio": false})
+		assert.Equal(t, false, facts["generate_audio"])
+	})
+
+	t.Run("first frame reaches Ark with an adaptive ratio", func(t *testing.T) {
+		for _, tc := range []struct {
+			model      string
+			size       string
+			resolution string
+		}{
+			{v25, "720x1280", "720p"},
+			{mini, "854x480", "480p"},
+		} {
+			body, facts, action := submit(t, tc.model, "multipart", map[string]any{
+				"prompt": "a cat", "seconds": "4", "size": tc.size, "generate_audio": "true", "input_reference": frame,
+			})
+			assert.Equal(t, "image_to_video", action, tc.model)
+			assert.Equal(t, map[string]any{
+				"model": tc.model, "duration": float64(4), "resolution": tc.resolution, "ratio": "adaptive", "generate_audio": true,
+				"content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": frame}, "role": "first_frame"},
+					map[string]any{"type": "text", "text": "a cat"},
+				},
+			}, body, tc.model)
+			assert.Equal(t, tc.resolution, facts["resolution"], tc.model)
+		}
+		body, _, _ := submit(t, pro10, "multipart", map[string]any{"prompt": "a cat", "image": frame})
+		assert.Equal(t, "adaptive", body["ratio"])
+		assert.NotContains(t, body, "resolution")
+		assert.NotContains(t, body, "generate_audio")
+		assert.Equal(t, "first_frame", body["content"].([]any)[0].(map[string]any)["role"])
+	})
+
+	for _, tc := range []struct {
+		name    string
+		model   string
+		kind    string
+		extra   map[string]any
+		wantErr string
+	}{
+		{"generate_audio on 1.0 pro", pro10, "json", map[string]any{"generate_audio": true}, pro10 + " does not support generate_audio"},
+		{"generate_audio as text in JSON", mini, "json", map[string]any{"generate_audio": "true"}, "generate_audio must be a boolean"},
+		{"generate_audio typo in multipart", mini, "multipart", map[string]any{"generate_audio": "yes"}, "generate_audio must be true or false"},
+		{"unlisted size", mini, "json", map[string]any{"size": "1024x1792"}, "size must be one of"},
+		{"1080p on mini", mini, "json", map[string]any{"size": "1920x1080"}, mini + " resolution must be one of 480p, 720p"},
+		{"size beside metadata.resolution", mini, "json", map[string]any{"size": "854x480", "metadata": map[string]any{"resolution": "720p"}}, "size cannot be combined with metadata.resolution or metadata.ratio"},
+		{"generate_audio beside metadata", mini, "json", map[string]any{"generate_audio": true, "metadata": map[string]any{"generate_audio": false}}, "generate_audio cannot be combined with metadata.generate_audio"},
+		{"two first frames", mini, "json", map[string]any{"input_reference": frame, "image": frame}, "input_reference cannot be combined with image"},
+		{"first frame beside images", mini, "json", map[string]any{"input_reference": frame, "images": []any{frame}}, "input_reference cannot be combined with images"},
+		{"first frame beside reference media", mini, "json", map[string]any{"input_reference": frame, "metadata": map[string]any{"content": []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": frame}}}}}, "input_reference cannot be combined with media in metadata.content"},
+		{"first frame object", mini, "json", map[string]any{"input_reference": map[string]any{"image_url": frame}}, "input_reference must be an image URL"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			client := map[string]any{"model": tc.model, "prompt": "a cat"}
+			maps.Copy(client, tc.extra)
+			_, err := decode(tc.model, tc.kind, client)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

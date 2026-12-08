@@ -26,8 +26,8 @@ const DEFAULT_VIDEO_PROFILE = { resolutions: SEEDANCE_RESOLUTIONS, maxDuration: 
 const SEEDANCE_REFERENCE_IMAGES = 9;
 const SEEDANCE_REFERENCE_AUDIOS = 3;
 const SEEDANCE_REFERENCE_MIN_DURATION = 4;
-// canonical 请求可用的 size 与对应的方舟 ratio、resolution；表外一律拒绝。
-const SEEDANCE_REFERENCE_SIZES = {
+// /v1/videos 请求可用的 size 与对应的方舟 ratio、resolution；表外一律拒绝。
+const SEEDANCE_VIDEO_SIZES = {
   "720x1280": { ratio: "9:16", resolution: "720p" },
   "1280x720": { ratio: "16:9", resolution: "720p" },
   "1080x1920": { ratio: "9:16", resolution: "1080p" },
@@ -343,7 +343,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.7.0",
+  version: "1.8.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -496,8 +496,8 @@ function referenceVideoBody(req, profile, modelName) {
     body.generate_audio = req.generate_audio;
   }
   if (req.size !== undefined) {
-    const size = typeof req.size === "string" ? SEEDANCE_REFERENCE_SIZES[req.size.trim().toLowerCase()] : undefined;
-    if (!size) throw new Error("size must be one of " + Object.keys(SEEDANCE_REFERENCE_SIZES).join(", "));
+    const size = typeof req.size === "string" ? SEEDANCE_VIDEO_SIZES[req.size.trim().toLowerCase()] : undefined;
+    if (!size) throw new Error("size must be one of " + Object.keys(SEEDANCE_VIDEO_SIZES).join(", "));
     if (!profile.resolutions.includes(size.resolution)) throw new Error(modelName + " resolution must be one of " + profile.resolutions.join(", "));
     body.ratio = size.ratio;
     body.resolution = size.resolution;
@@ -510,6 +510,50 @@ function referenceVideoBody(req, profile, modelName) {
     body.duration = seconds;
   }
   return body;
+}
+
+// /v1/videos 不带 generation_mode 的文生与首帧请求（节点：model、prompt、seconds、size、generate_audio，
+// 首帧另带 input_reference）：把这些顶层字段落到方舟字段所在的 metadata，build、预扣估算与旧按次倍率都从
+// 那里读。首帧按方舟要求用 adaptive 画幅（Seedance 2.5 只收 adaptive），输出跟随首帧图，size 只取分辨率档。
+// 做不到的组合在建单前拒绝，不静默丢字段。
+function videoFieldsToMetadata(req, profile, modelName) {
+  const requestBody = Object.assign({}, req);
+  const given = objectValue(req.metadata, "metadata");
+  const metadata = Object.assign({}, given);
+  const frameFields = ["input_reference", "image"].filter((key) => req[key] !== undefined && req[key] !== "");
+  const hasSize = req.size !== undefined && req.size !== "";
+  if (!frameFields.length && !hasSize && req.generate_audio === undefined) return requestBody;
+
+  if (hasSize) {
+    if (given.resolution !== undefined || given.ratio !== undefined) throw new Error("size cannot be combined with metadata.resolution or metadata.ratio");
+    const raw = typeof req.size === "string" ? req.size.trim().toLowerCase().replace("*", "x") : "";
+    const size = SEEDANCE_RESOLUTIONS.includes(raw) ? { resolution: raw } : SEEDANCE_VIDEO_SIZES[raw];
+    if (!size) throw new Error("size must be one of " + SEEDANCE_RESOLUTIONS.concat(Object.keys(SEEDANCE_VIDEO_SIZES)).join(", "));
+    if (!profile.resolutions.includes(size.resolution)) throw new Error(modelName + " resolution must be one of " + profile.resolutions.join(", "));
+    metadata.resolution = size.resolution;
+    if (size.ratio) metadata.ratio = size.ratio;
+  }
+  if (req.generate_audio !== undefined) {
+    // 只有 1.5 pro 与 2.x 能开关声音。
+    if (!profile.audio && !profile.referenceToVideo) throw new Error(modelName + " does not support generate_audio");
+    if (typeof req.generate_audio !== "boolean") throw new Error("generate_audio must be a boolean");
+    if (given.generate_audio !== undefined) throw new Error("generate_audio cannot be combined with metadata.generate_audio");
+    metadata.generate_audio = req.generate_audio;
+  }
+  if (frameFields.length) {
+    const field = frameFields[0];
+    if (frameFields.length > 1) throw new Error(field + " cannot be combined with " + frameFields[1]);
+    if (req.images !== undefined) throw new Error(field + " cannot be combined with images");
+    const url = req[field];
+    if (typeof url !== "string" || !/^(https?:\/\/|data:image\/|asset:\/\/)\S+$/i.test(url)) throw new Error(field + " must be an image URL");
+    const content = Array.isArray(given.content) ? given.content : [];
+    if (content.some((item) => item && item.type !== "text")) throw new Error(field + " cannot be combined with media in metadata.content");
+    metadata.content = [{ type: "image_url", image_url: { url: url }, role: "first_frame" }].concat(content);
+    metadata.ratio = given.ratio ?? "adaptive";
+  }
+  for (const key of ["input_reference", "image", "size", "generate_audio"]) delete requestBody[key];
+  requestBody.metadata = metadata;
+  return requestBody;
 }
 
 // Max-pixel 16:9 dimensions per resolution tier. Used when ratio is absent or
@@ -1359,7 +1403,7 @@ protocols.openai_video = {
         kind: "submit",
         model: ctx.model,
         action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
-        requestBody: requestBody,
+        requestBody: videoFieldsToMetadata(requestBody, videoProfile(ctx), trimmed(ctx.upstreamModel || ctx.model)),
       };
     }
     const first = function (name) {
@@ -1391,11 +1435,15 @@ protocols.openai_video = {
       throw new Error("seconds must be -1 or between 1 and 3600");
     // vendorBody carries a native request's own body; clients of this protocol cannot set it.
     delete req.vendorBody;
+    if (req.generate_audio !== undefined) {
+      if (req.generate_audio !== "true" && req.generate_audio !== "false") throw new Error("generate_audio must be true or false");
+      req.generate_audio = req.generate_audio === "true";
+    }
     return {
       kind: "submit",
       model: ctx.model,
       action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
-      requestBody: Object.assign({}, req, { model: ctx.model }),
+      requestBody: videoFieldsToMetadata(Object.assign({}, req, { model: ctx.model }), videoProfile(ctx), trimmed(ctx.upstreamModel || ctx.model)),
     };
   },
   render: function (ctx, task) {
