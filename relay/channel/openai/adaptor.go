@@ -540,10 +540,21 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 			mf = form
 		}
 
+		// gpt-image 只认 size：表单里的 aspect_ratio 换成 size，不原样转发。
+		replaceRatio := false
+		if mf != nil && len(mf.Value["aspect_ratio"]) > 0 && strings.HasPrefix(strings.ToLower(request.Model), gptImagePrefix) {
+			size, err := gptImageSize(mf.Value["aspect_ratio"][0], url.Values(mf.Value).Get("size"))
+			if err != nil {
+				return nil, err
+			}
+			writer.WriteField("size", size)
+			replaceRatio = true
+		}
+
 		// 写入所有非文件字段
 		if mf != nil {
 			for key, values := range mf.Value {
-				if key == "model" {
+				if key == "model" || (replaceRatio && key == "aspect_ratio") {
 					continue
 				}
 				for _, value := range values {
@@ -645,10 +656,25 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 		return &requestBody, nil
 
 	default:
+		ratio, ok := request.Extra["aspect_ratio"]
+		if !ok {
+			return request, nil
+		}
+		if strings.HasPrefix(strings.ToLower(request.Model), gptImagePrefix) {
+			var value string
+			if err := common.Unmarshal(ratio, &value); err != nil {
+				return nil, types.NewErrorWithStatusCode(errors.New("aspect_ratio must be a string"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+			size, err := gptImageSize(value, request.Size)
+			if err != nil {
+				return nil, err
+			}
+			request.Size = size
+			return request, nil
+		}
 		// agnes 生图靠顶层 aspect_ratio 定画幅，省略即出 1:1；ImageRequest 序列化会丢掉未声明字段，
 		// 这里单独带上。只认 agnes-image 模型族，其他 OpenAI 兼容上游不认该字段。
-		ratio, ok := request.Extra["aspect_ratio"]
-		if !ok || !strings.HasPrefix(strings.ToLower(request.Model), "agnes-image") {
+		if !strings.HasPrefix(strings.ToLower(request.Model), "agnes-image") {
 			return request, nil
 		}
 		encoded, err := common.Marshal(request)
@@ -662,6 +688,33 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 		body["aspect_ratio"] = ratio
 		return body, nil
 	}
+}
+
+const gptImagePrefix = "gpt-image-2"
+
+// gpt-image-2 起的模型只认 size；取值满足 OpenAI 图像指南的自定义尺寸规则
+// （边长为 16 的倍数、长短边不超过 3:1、总像素 655360..8294400）。
+var gptImageSizeByRatio = map[string]string{
+	"1:1":  "1024x1024",
+	"3:2":  "1536x1024",
+	"2:3":  "1024x1536",
+	"4:3":  "1536x1152",
+	"3:4":  "1152x1536",
+	"16:9": "1536x864",
+	"9:16": "864x1536",
+}
+
+// gptImageSize 把客户端的 aspect_ratio 换成 gpt-image 的 size；换不了在派发前回 400。
+func gptImageSize(ratio, size string) (string, error) {
+	mapped, ok := gptImageSizeByRatio[ratio]
+	if size == "" && ok {
+		return mapped, nil
+	}
+	reason := "aspect_ratio must be one of 1:1, 3:2, 2:3, 4:3, 3:4, 16:9, 9:16"
+	if size != "" {
+		reason = "aspect_ratio cannot be combined with size"
+	}
+	return "", types.NewErrorWithStatusCode(errors.New(reason), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 }
 
 func isJSONRequest(c *gin.Context) bool {
