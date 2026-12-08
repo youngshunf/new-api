@@ -1,8 +1,16 @@
 // Protocol capabilities, not prices. Keep defaults and validation shared by
 // native requests, compatibility protocols, and submission billing facts.
+// kind "all" 是全能模型（万相 3.0、HappyWan）：input.media 带首尾帧或各类参考，parameters.audio 开关
+// 声音，时长可交给模型（-1），计费秒数为输入视频加输出视频。media 是各素材类型的数量上限；
+// maxBilledSeconds 是带参考视频时的预扣秒数（万相 3.0 限定输入加输出不超过 30 秒；HappyWan 只分别限定
+// 参考视频合计 45 秒、输出 45 秒）。
+const WAN3_MEDIA = { first_frame: 1, last_frame: 1, reference_image: 10, reference_video: 5, reference_audio: 5, file: 1, link: 1 };
+const HAPPYWAN_MEDIA = { first_frame: 1, last_frame: 1, reference_image: 50, reference_video: 10, reference_audio: 10 };
 const WAN_MODELS = {
-  "wan3.0-video": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
-  "wan3.0-video-prime": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
+  "wan3.0-video": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30, maxBilledSeconds: 30, media: WAN3_MEDIA },
+  "wan3.0-video-prime": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30, maxBilledSeconds: 30, media: WAN3_MEDIA },
+  // HappyWan 的参数表没有 prompt_extend（help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference）。
+  happywan: { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 45, maxBilledSeconds: 90, media: HAPPYWAN_MEDIA, promptExtend: false },
   "wan2.7-t2v": { kind: "t2v", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
   "wan2.7-i2v": { kind: "media", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
   "wan2.6-t2v": { kind: "size", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
@@ -170,7 +178,7 @@ function wanVideoUsageSchema(resolutions, audio) {
   const resolutionLabels = {};
   for (const resolution of resolutions) resolutionLabels[resolution] = { en: resolution, zh: resolution };
   const schema = {
-    // Billable seconds: output duration, or input + output for Wan3.
+    // Billable seconds: output duration, or input + output for the "all" models.
     seconds: {
       type: "number",
       unit: "second",
@@ -226,13 +234,14 @@ export const meta = {
     en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
     zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
   },
-  version: "1.6.0",
+  version: "1.7.0",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
   models: [
     "wan3.0-video",
     "wan3.0-video-prime",
+    "happywan",
     "wan2.7-t2v",
     "wan2.7-t2v-2026-04-25",
     "wan2.7-t2v-2026-06-12",
@@ -794,9 +803,9 @@ function objectValue(value, name) {
   return value;
 }
 
-// Decoders fold wan3.0's "-1 = smart duration" sentinel, wherever the client
-// put it, into one boolean marker; convert sends -1 upstream and extractUsage
-// reserves 30 seconds, the longest wan3.0 output, for it.
+// Decoders fold the "-1 = smart duration" sentinel of the "all" models, wherever
+// the client put it, into one boolean marker; convert sends -1 upstream and
+// extractUsage reserves the model's longest output for it.
 function normalizeRequest(value) {
   const req = Object.assign({}, value);
   const metadata = objectValue(req.metadata, "metadata");
@@ -903,6 +912,47 @@ function audioToVideoRequest(req, model) {
   return body;
 }
 
+// /v1/videos canonical 参考图生视频（generation_mode=reference_to_video）只收这些顶层字段。
+const REFERENCE_TO_VIDEO_FIELDS = ["model", "prompt", "seconds", "size", "generation_mode", "reference_images", "reference_audios", "generate_audio"];
+
+// canonical 参考图生视频请求翻译成全能模型的原生 media：先参考图、再参考音频，各自保持客户端顺序
+// （提示词按此称「图1」「音频1」），不得重排。size、时长范围与声音开关沿用 convert 的模型约束。
+function referenceToVideoRequest(req, model) {
+  for (const key of Object.keys(req)) {
+    if (!REFERENCE_TO_VIDEO_FIELDS.includes(key)) throw new Error("generation_mode cannot be combined with " + key);
+  }
+  const profile = modelProfile(model);
+  if (profile.kind !== "all") throw new Error(model + " does not support reference_to_video");
+  if (typeof req.prompt !== "string" || !req.prompt.trim()) throw new Error("prompt is required");
+  const media = [];
+  for (const [key, type, min] of [
+    ["reference_images", "reference_image", 1],
+    ["reference_audios", "reference_audio", 0],
+  ]) {
+    const urls = req[key] === undefined && min === 0 ? [] : req[key];
+    if (!Array.isArray(urls)) throw new Error(key + " must be an array of https URLs");
+    if (urls.length < min || urls.length > profile.media[type]) throw new Error(key + " must contain " + min + " to " + profile.media[type] + " URLs");
+    urls.forEach(function (url, index) {
+      if (typeof url !== "string" || !/^https:\/\/\S+$/i.test(url.trim())) throw new Error(key + "[" + index + "] must be an https URL");
+      media.push({ type: type, url: url.trim() });
+    });
+  }
+  const body = { generation_mode: "reference_to_video", prompt: req.prompt, media: media };
+  if (req.size !== undefined) body.size = req.size;
+  if (req.generate_audio !== undefined) {
+    if (typeof req.generate_audio !== "boolean") throw new Error("generate_audio must be a boolean");
+    body.generate_audio = req.generate_audio;
+  }
+  if (req.seconds !== undefined) {
+    const raw = typeof req.seconds === "string" ? req.seconds.trim() : req.seconds;
+    const seconds = typeof raw === "number" || /^-?\d+$/.test(raw) ? Number(raw) : NaN;
+    if (seconds !== -1 && !(Number.isInteger(seconds) && seconds > 0)) throw new Error("seconds must be -1 or a positive integer");
+    if (seconds === -1) body.auto_duration = true;
+    else body.duration = seconds;
+  }
+  return body;
+}
+
 function videoAction(req) {
   const input = objectValue((req.metadata || {}).input, "metadata.input");
   for (const source of [req, input]) {
@@ -924,8 +974,12 @@ function convert(ctx) {
   const profile = modelProfile(upstreamModel);
   const metadata = objectValue(req.metadata, "metadata");
   if (metadata.model !== undefined && metadata.model !== upstreamModel) throw new Error("can't change model with metadata");
-  // decode 按客户端模型翻译了音频驱动生视频；渠道映射可能换了上游模型，这里按实际上游再核一次。
-  if (req.generation_mode !== undefined) {
+  // decode 按客户端模型翻译了 canonical 请求；渠道映射可能换了上游模型，这里按实际上游再核一次。
+  if (req.generation_mode === "reference_to_video") {
+    if (profile.kind !== "all") throw new Error(upstreamModel + " does not support reference_to_video");
+    // 没有解码器的入口会原样带来 reference_images：拒绝，避免丢掉参考后按文生视频扣费。
+    if (req.reference_images !== undefined || !Array.isArray(req.media) || !req.media.length) throw new Error("reference_to_video requires /v1/videos");
+  } else if (req.generation_mode !== undefined) {
     if (req.generation_mode !== "audio_to_video") throw new Error("generation_mode must be audio_to_video");
     if (!drivesWithAudio(profile)) throw new Error(upstreamModel + " does not support audio_to_video");
   }
@@ -937,9 +991,15 @@ function convert(ctx) {
   if (image && input.img_url === undefined) input.img_url = image;
   Object.assign(input, objectValue(metadata.input, "metadata.input"));
   const nativeParameters = objectValue(metadata.parameters, "metadata.parameters");
-  const parameters = profile.kind === "speech" ? {} : { prompt_extend: true };
+  const parameters = profile.kind === "speech" || profile.promptExtend === false ? {} : { prompt_extend: true };
   for (const key of ["resolution", "ratio", "prompt_extend", "watermark", "audio", "seed", "shot_type"]) {
     if (req[key] !== undefined) parameters[key] = req[key];
+  }
+  // /v1/videos 的 generate_audio 就是百炼的 parameters.audio；没有声音开关的模型直接拒绝，不静默忽略。
+  if (req.generate_audio !== undefined) {
+    if (profile.kind !== "all" && !WAN_AUDIO_VIDEO_MODELS.includes(modelKey(upstreamModel))) throw new Error(upstreamModel + " does not support generate_audio");
+    if (typeof req.generate_audio !== "boolean") throw new Error("generate_audio must be a boolean");
+    parameters.audio = req.generate_audio;
   }
   Object.assign(parameters, nativeParameters);
   for (const key of ["prompt_extend", "watermark", "audio"]) {
@@ -980,7 +1040,7 @@ function convert(ctx) {
   if (rawDuration != null && ((typeof rawDuration !== "number" && typeof rawDuration !== "string") || String(rawDuration).trim() === ""))
     throw new Error("duration must be a number");
   const duration = rawDuration == null ? 5 : Number(rawDuration);
-  if (duration === -1 && profile.kind !== "all") throw new Error("duration -1 (smart duration) is only supported by wan3.0 models");
+  if (duration === -1 && profile.kind !== "all") throw new Error("duration -1 (smart duration) is only supported by wan3.0 and happywan models");
   if (profile.kind === "speech") {
     if (rawDuration != null && (!Number.isFinite(duration) || duration <= 0 || duration >= 20))
       throw new Error("wan2.2-s2v duration must be positive and less than 20 seconds; output follows the audio");
@@ -1005,10 +1065,7 @@ function convert(ctx) {
       if (trimmed(input.audio_url)) input.media.push({ type: profile.kind === "media" ? "driving_audio" : "reference_audio", url: input.audio_url });
     }
     const counts = {};
-    const limits =
-      profile.kind === "media"
-        ? { first_frame: 1, last_frame: 1, driving_audio: 1, first_clip: 1 }
-        : { first_frame: 1, last_frame: 1, reference_image: 10, reference_video: 5, reference_audio: 5, file: 1, link: 1 };
+    const limits = profile.kind === "media" ? { first_frame: 1, last_frame: 1, driving_audio: 1, first_clip: 1 } : profile.media;
     for (const media of input.media) {
       if (!media || !Object.prototype.hasOwnProperty.call(limits, media.type) || !trimmed(media.url)) throw new Error("invalid input.media type or url");
       counts[media.type] = (counts[media.type] || 0) + 1;
@@ -1021,8 +1078,8 @@ function convert(ctx) {
       const frames = counts.first_frame || counts.last_frame;
       const references = counts.reference_image || counts.reference_video || counts.reference_audio || counts.file || counts.link;
       if ((frames && references) || (counts.file && counts.link) || (counts.last_frame && !counts.first_frame))
-        throw new Error("unsupported wan3.0 input.media combination");
-      if (!trimmed(input.prompt) && !input.media.length) throw new Error("wan3.0-video requires prompt or input.media");
+        throw new Error("unsupported " + upstreamModel + " input.media combination");
+      if (!trimmed(input.prompt) && !input.media.length) throw new Error(upstreamModel + " requires prompt or input.media");
     }
     if (!input.media.length) delete input.media;
     delete input.img_url;
@@ -1052,6 +1109,7 @@ function resolutionRatio(body) {
   const ratios = {
     "wan3.0-video": { "480P": 1, "720P": 2, "1080P": 4 },
     "wan3.0-video-prime": { "480P": 1, "720P": 2, "1080P": 4 },
+    happywan: { "480P": 1, "720P": 2, "1080P": 4 },
     "wan2.6-i2v": { "720P": 1, "1080P": 1 / 0.6 },
     "wan2.5-t2v-preview": { "480P": 1, "720P": 2, "1080P": 1 / 0.3 },
     "wan2.2-t2v-plus": { "480P": 1, "1080P": 5 },
@@ -1165,8 +1223,8 @@ export function buildSubmitRequest(ctx) {
     method: "POST",
     headers: dashScopeHeaders(ctx, true),
     body: body,
-    // convert 已核过 generation_mode 只能是 audio_to_video。
-    action: ctx.requestBody.generation_mode !== undefined ? "audio_to_video" : videoAction(body.input),
+    // convert 已核过 generation_mode 只能是 audio_to_video 或 reference_to_video。
+    action: ctx.requestBody.generation_mode ?? videoAction(body.input),
   };
 }
 
@@ -1267,13 +1325,14 @@ export function extractUsage(ctx) {
     return estimate;
   }
   const body = convert(ctx);
-  const kind = modelProfile(body.model).kind;
+  const profile = modelProfile(body.model);
   const hasVideo = (body.input.media || []).some(function (media) {
     return media.type === "reference_video";
   });
   let seconds = body.parameters.duration;
-  if (kind === "speech") seconds = 20;
-  else if (kind === "all" && (hasVideo || seconds === -1)) seconds = 30;
+  if (profile.kind === "speech") seconds = 20;
+  else if (profile.kind === "all" && hasVideo) seconds = profile.maxBilledSeconds;
+  else if (seconds === -1) seconds = profile.maxDuration;
   if (ctx.usagePurpose === "billing_ratios") {
     const ratios = { seconds: seconds };
     const resolution = resolutionRatio(body);
@@ -1302,10 +1361,11 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const usage = (body && body.usage) || {};
   const facts = {};
   const model = modelKey(task && (task.upstreamModel || task.model));
-  if (model === "wan3.0-video" || model === "wan3.0-video-prime" || (!model && usage.input_video_duration != null)) {
+  const billsInputVideo = Object.prototype.hasOwnProperty.call(WAN_MODELS, model) && WAN_MODELS[model].kind === "all";
+  if (billsInputVideo || (!model && usage.input_video_duration != null)) {
     const inputSeconds = usage.input_video_duration;
     const outputSeconds = usage.output_video_duration ?? usage.duration;
-    // Partial Wan3 statistics cannot establish the total billable duration.
+    // Partial statistics cannot establish the total billable duration.
     // Keep the reservation when either side is missing. Invalid supplied facts
     // reach the host validator unchanged, which logs and rejects them.
     if (inputSeconds != null && outputSeconds != null) {
@@ -1702,18 +1762,19 @@ export const protocols = {
         else if (req.duration !== undefined) req.seconds = Number(req.duration);
         if (req.duration !== undefined) req.duration = Number(req.duration);
         if (req.seed !== undefined) req.seed = Number(req.seed);
-        for (const key of ["prompt_extend", "watermark", "audio", "auto_duration"]) {
+        for (const key of ["prompt_extend", "watermark", "audio", "auto_duration", "generate_audio"]) {
           if (req[key] === undefined) continue;
           if (req[key] !== "true" && req[key] !== "false") throw new Error(key + " must be true or false");
           req[key] = req[key] === "true";
         }
       } else throw new Error("JSON or multipart body required");
       if (!req || typeof req !== "object" || Array.isArray(req)) throw new Error("request body must be an object");
-      // canonical 音频驱动生视频：generation_mode 与首帧、驱动音频 URL 都在 JSON 顶层。
+      // canonical 请求（音频驱动或参考图生视频）：generation_mode 与素材 URL 都在 JSON 顶层。
       if (Object.prototype.hasOwnProperty.call(req, "generation_mode")) {
-        if (ctx.body.kind !== "json") throw new Error("generation_mode requires a JSON body with first_frame and driving_audio URLs");
-        const requestBody = Object.assign(audioToVideoRequest(req, ctx.upstreamModel || ctx.model), { model: ctx.model });
-        return { kind: "submit", model: ctx.model, action: "audio_to_video", requestBody: requestBody };
+        if (ctx.body.kind !== "json") throw new Error("generation_mode requires a JSON body with media URLs");
+        const translate = req.generation_mode === "reference_to_video" ? referenceToVideoRequest : audioToVideoRequest;
+        const requestBody = Object.assign(translate(req, ctx.upstreamModel || ctx.model), { model: ctx.model });
+        return { kind: "submit", model: ctx.model, action: requestBody.generation_mode, requestBody: requestBody };
       }
       if (req.images !== undefined && !Array.isArray(req.images)) throw new Error("images must be an array");
       const requestBody = normalizeRequest(Object.assign({}, req, { model: ctx.model }));

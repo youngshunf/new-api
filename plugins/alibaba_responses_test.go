@@ -1743,7 +1743,7 @@ func TestAlibabaAudioToVideo(t *testing.T) {
 		{"data URL audio", "wan2.7-i2v", map[string]any{"driving_audio": "data:audio/mp3;base64,AAAA"}, "", "driving_audio must be an https URL"},
 		{"no prompt", "wan2.7-i2v", nil, "prompt", "prompt is required"},
 		{"unknown mode", "wan2.7-i2v", map[string]any{"generation_mode": "lip_sync"}, "", "generation_mode must be audio_to_video"},
-		{"reference mode", "wan2.7-i2v", map[string]any{"generation_mode": "reference_to_video"}, "", "generation_mode must be audio_to_video"},
+		{"reference mode", "wan2.7-i2v", map[string]any{"generation_mode": "reference_to_video"}, "", "generation_mode cannot be combined with "},
 		{"wan3.0 would take the audio as a voice reference", "wan3.0-video", nil, "", "wan3.0-video does not support audio_to_video"},
 		{"text-to-video model", "wan2.7-t2v", nil, "", "wan2.7-t2v does not support audio_to_video"},
 		{"image-to-video model", "wan2.6-i2v", nil, "", "wan2.6-i2v does not support audio_to_video"},
