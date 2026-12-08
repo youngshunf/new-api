@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/retrycontrol"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -652,4 +653,124 @@ export function ingress(ctx, req) {
 	require.Nil(t, taskErr)
 	assert.Equal(t, "task: mail [email] a lighthouse", gjson.Get(sent, "prompt").Str, sent)
 	assert.Equal(t, "kling-v3", gjson.Get(sent, "model_name").Str)
+}
+
+// 任务建单与 LLM 中继同一套上游欠费处理：换渠道重发；没有后备时对外 503 并隐藏
+// 上游原文，原文只进管理员可见的错误日志。其它 400 仍按请求错误原样返回。
+func TestTaskSubmissionFailsOverOnUpstreamAccountArrearage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+	require.NoError(t, i18n.Init())
+
+	// 渠道重选要走真实的 abilities 查询，复用跑过正式迁移的隔离库。
+	user, _ := setupResponsesWSRequestTest(t)
+	database := model.DB
+	require.NoError(t, database.AutoMigrate(&model.Task{}))
+	previousRetries, previousErrorLog, previousLogConsume, previousBatchUpdate := common.RetryTimes, constant.ErrorLogEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled
+	common.RetryTimes, constant.ErrorLogEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled = 1, true, true, false
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"arrears-video-1":0.01}`))
+	t.Cleanup(func() {
+		common.RetryTimes, constant.ErrorLogEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled = previousRetries, previousErrorLog, previousLogConsume, previousBatchUpdate
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
+	})
+	require.NoError(t, database.Model(user).Update("quota", 1_000_000).Error)
+	plugin, err := pluginruntime.DefaultRegistry.Register(`export const meta = {apiVersion: 1, key: "arrears-video", name: "Video", version: "1.0.0", author: {name: "Test"}, models: ["arrears-video-1"], fetchMode: "per_task"};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit", method: "POST", body: {prompt: ctx.requestBody.prompt}}; }
+export function parseSubmitResponse() { return {taskId: "up-1"}; }
+export function buildQueryRequest(ctx) { return {url: ctx.baseUrl + "/query"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }`, pluginruntime.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pluginruntime.DefaultRegistry.Unregister(plugin.Meta.Key) })
+
+	const providerID = "bailian-task-request-123"
+	arrearage := `{"code":"Arrearage","message":"Access denied, please make sure your account is in good standing.","request_id":"` + providerID + `"}`
+	for _, tc := range []struct {
+		name, errorBody string
+		withBackup      bool
+		wantStatus      int
+		wantBackupCalls int
+	}{
+		{"欠费时切换到后备渠道", arrearage, true, http.StatusOK, 1},
+		{"欠费且无后备时返回服务不可用", arrearage, false, http.StatusServiceUnavailable, 0},
+		{"普通参数错误维持原错误", `{"code":"InvalidParameter","message":"unsupported input"}`, true, http.StatusBadRequest, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, database.Where("1 = 1").Delete(&model.Channel{}).Error)
+			require.NoError(t, database.Where("1 = 1").Delete(&model.Ability{}).Error)
+			require.NoError(t, model.LOG_DB.Where("1 = 1").Delete(&model.Log{}).Error)
+			primaryCalls, backupCalls := 0, 0
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				primaryCalls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, tc.errorBody)
+			}))
+			defer primary.Close()
+			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				backupCalls++
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer backup.Close()
+			addChannel := func(name, baseURL string, priority int64) model.Channel {
+				channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: name, Key: "sk-test", BaseURL: &baseURL, Status: common.ChannelStatusEnabled, Models: "arrears-video-1", Group: "default"}
+				channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "arrears-video"})
+				require.NoError(t, database.Create(&channel).Error)
+				require.NoError(t, database.Create(&model.Ability{ChannelId: channel.Id, Model: "arrears-video-1", Group: "default", Enabled: true, Priority: &priority}).Error)
+				return channel
+			}
+			channel := addChannel("arrears-primary", primary.URL, 20)
+			if tc.withBackup {
+				addChannel("arrears-backup", backup.URL, 0)
+			}
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/arrears-video", strings.NewReader(`{"model":"arrears-video-1","prompt":"a cat"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Params = gin.Params{{Key: "key", Value: "arrears-video"}}
+			common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserQuota, 1_000_000)
+			middleware.PrepareTaskPluginSubmit()(c)
+			require.False(t, c.IsAborted(), recorder.Body.String())
+			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "arrears-video-1"))
+			billing := &reservingBilling{nativeRouteBilling{userID: user.Id}}
+			relayInfo := &relaycommon.RelayInfo{
+				UserId: user.Id, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
+				OriginModelName: "arrears-video-1", Billing: billing,
+				TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task_" + tc.name},
+			}
+
+			outcome, taskErr := executeTaskSubmissionWith(c, relayInfo, relay.RelayTaskSubmit)
+			if taskErr != nil {
+				respondTaskSubmissionError(c, taskErr)
+			} else {
+				presentTaskSubmission(c, outcome)
+			}
+
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			assert.Equal(t, 1, primaryCalls)
+			assert.Equal(t, tc.wantBackupCalls, backupCalls)
+			switch tc.wantStatus {
+			case http.StatusServiceUnavailable:
+				assert.Equal(t, i18n.T(c, i18n.MsgRelayModelServiceUnavailable), gjson.Get(recorder.Body.String(), "message").Str)
+				assert.NotContains(t, recorder.Body.String(), providerID)
+				assert.NotContains(t, recorder.Body.String(), "good standing")
+				assert.Equal(t, "upstream_unavailable", recorder.Header().Get(retrycontrol.HeaderRetryReason))
+				assert.Contains(t, billing.events, "refund")
+			case http.StatusBadRequest:
+				assert.Equal(t, "fail_to_fetch_task", gjson.Get(recorder.Body.String(), "code").Str)
+				assert.Contains(t, recorder.Body.String(), "unsupported input")
+				return
+			}
+			var entry model.Log
+			require.NoError(t, model.LOG_DB.Where("channel_id = ? AND type = ?", channel.Id, model.LogTypeError).First(&entry).Error)
+			assert.NotContains(t, entry.Content, providerID)
+			assert.Contains(t, gjson.Get(entry.Other, "admin_info.upstream_error_detail").Str, providerID)
+		})
+	}
 }
