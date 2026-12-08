@@ -645,7 +645,22 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 		return &requestBody, nil
 
 	default:
-		return request, nil
+		// agnes 生图靠顶层 aspect_ratio 定画幅，省略即出 1:1；ImageRequest 序列化会丢掉未声明字段，
+		// 这里单独带上。只认 agnes-image 模型族，其他 OpenAI 兼容上游不认该字段。
+		ratio, ok := request.Extra["aspect_ratio"]
+		if !ok || !strings.HasPrefix(strings.ToLower(request.Model), "agnes-image") {
+			return request, nil
+		}
+		encoded, err := common.Marshal(request)
+		if err != nil {
+			return nil, err
+		}
+		var body map[string]json.RawMessage
+		if err := common.Unmarshal(encoded, &body); err != nil {
+			return nil, err
+		}
+		body["aspect_ratio"] = ratio
+		return body, nil
 	}
 }
 

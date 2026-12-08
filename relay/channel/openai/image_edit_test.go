@@ -106,3 +106,43 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 		convertAndReplay(t, c, prompt)
 	})
 }
+
+// agnes 生图靠顶层 aspect_ratio 定画幅，经网关必须原样送到上游；其他 OpenAI 兼容上游不认该字段。
+func TestConvertImageGenerationRequestAspectRatio(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		expected string
+	}{
+		{
+			name:     "agnes keeps aspect_ratio",
+			body:     `{"model":"agnes-image-2.5-flash","prompt":"p","aspect_ratio":"9:16","unknown":1}`,
+			expected: `{"model":"agnes-image-2.5-flash","prompt":"p","aspect_ratio":"9:16"}`,
+		},
+		{
+			name:     "agnes without aspect_ratio is unchanged",
+			body:     `{"model":"agnes-image-2.5-flash","prompt":"p","size":"720x1280"}`,
+			expected: `{"model":"agnes-image-2.5-flash","prompt":"p","size":"720x1280"}`,
+		},
+		{
+			name:     "other models drop aspect_ratio",
+			body:     `{"model":"gpt-image-2","prompt":"p","aspect_ratio":"9:16"}`,
+			expected: `{"model":"gpt-image-2","prompt":"p"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var request dto.ImageRequest
+			require.NoError(t, common.Unmarshal([]byte(tc.body), &request))
+
+			converted, err := (&Adaptor{}).ConvertImageRequest(nil, &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesGenerations,
+			}, request)
+			require.NoError(t, err)
+			outbound, err := common.Marshal(converted)
+			require.NoError(t, err)
+
+			require.JSONEq(t, tc.expected, string(outbound))
+		})
+	}
+}
