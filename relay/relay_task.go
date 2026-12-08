@@ -391,7 +391,13 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		responseBody, _ := io.ReadAll(resp.Body)
-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		taskErr := service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		// 上游欠费与 LLM 中继共用一处识别，不能让它冒充请求参数错误。
+		resp.Body = io.NopCloser(bytes.NewReader(responseBody))
+		if service.RelayErrorHandler(c.Request.Context(), resp, false).GetErrorCode() == service.ErrorCodeUpstreamAccountUnavailable {
+			taskErr.Code = string(service.ErrorCodeUpstreamAccountUnavailable)
+		}
+		return nil, taskErr
 	}
 
 	// 10. Parse only. The controller presents the response after the durable

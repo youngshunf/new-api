@@ -750,9 +750,13 @@ func executeTaskSubmissionWith(
 			channel, channelErr = getChannel(c, relayInfo, retryParam)
 			if channelErr != nil {
 				logger.LogError(c, channelErr.Error())
-				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
+				// 欠费渠道已从候选集剔除，没有后备时保留导致切换的失败作为终局原因。
+				if !retryParam.UseHighestPriority || channelErr.GetErrorCode() != types.ErrorCodeGetChannelFailed {
+					taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
+				}
 				break
 			}
+			retryParam.UseHighestPriority = false
 		}
 		diagnostics.attempt(retryParam.GetRetry()+1, channel, relayInfo.LockedChannel != nil)
 
@@ -798,6 +802,10 @@ func executeTaskSubmissionWith(
 		}
 
 		willRetry := decision.Action == "retry"
+		if willRetry && decision.Reason == string(service.ErrorCodeUpstreamAccountUnavailable) {
+			service.GetChannelConstraints(c).AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterExcludeChannel, ExcludedChannelID: channel.Id})
+			retryParam.UseHighestPriority = true
+		}
 		diagnostics.attemptFailed(retryParam.GetRetry()+1, channel, taskErr, willRetry)
 		if !willRetry {
 			break
@@ -812,6 +820,10 @@ func executeTaskSubmissionWith(
 
 	if taskErr != nil {
 		diagnostics.failed(stage, "task_error", taskErr, false)
+		// 上游账户问题与 LLM 中继同口径：对外 503 并隐藏原文，原文只留在渠道错误日志里。
+		if taskErr.Code == string(service.ErrorCodeUpstreamAccountUnavailable) {
+			taskErr = service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgRelayModelServiceUnavailable)), string(types.ErrorCodeBadResponseStatusCode), http.StatusServiceUnavailable)
+		}
 		return nil, taskErr
 	}
 	if result == nil {
@@ -1057,7 +1069,12 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
+	code := types.ErrorCodeBadResponseStatusCode
+	if taskErr.Code == string(service.ErrorCodeUpstreamAccountUnavailable) {
+		// 错误日志靠这个码对普通用户隐藏上游原文。
+		code = service.ErrorCodeUpstreamAccountUnavailable
+	}
+	return types.NewOpenAIError(err, code, taskErr.StatusCode)
 }
 
 // decideTaskRetry is the single retry decision for task submissions. The
@@ -1087,6 +1104,14 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 	case pinned.Plugin != nil && !pinned.Plugin.Meta.SubmitReplaySafe() && taskErr.StatusCode != http.StatusTooManyRequests:
 		// The vendor may already hold the order this attempt sent.
 		stop.Reason, stop.Source = "system_retry_exclusion", "plugin"
+	case taskErr.Code == string(service.ErrorCodeUpstreamAccountUnavailable):
+		if _, bound, _ := service.GetChannelConstraints(c).ResolvedPin(); bound {
+			stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
+			break
+		}
+		// 欠费是上游在建单前的明确拒绝，换渠道重发不会重复下单。
+		retry.Reason = taskErr.Code
+		return retry
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
 		return retry
 	case taskErr.StatusCode/100 == 5:
