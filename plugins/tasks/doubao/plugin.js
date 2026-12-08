@@ -46,8 +46,21 @@ const NON_CANONICAL_VIDEO_FIELDS = ["metadata", "images", "image", "input_refere
 // native transparency output (background auto, no transparent input needed);
 // layerImages is the ceiling of layer_decomposition_options.max_images and
 // replaces MAX_IMAGE_OUTPUTS for the model.
+// OpenAI Images 请求的 aspect_ratio：Ark 只认 size，按方舟文档给出的 2K 推荐像素值换算
+// （与省略 size 时的默认档同价）。只登记在像素范围容得下这组值的模型上。
+const SEEDREAM_2K_SIZES = {
+  "1:1": "2048x2048",
+  "4:3": "2368x1776",
+  "3:4": "1776x2368",
+  "16:9": "2816x1584",
+  "9:16": "1584x2816",
+  "3:2": "2496x1664",
+  "2:3": "1664x2496",
+  "21:9": "3136x1344",
+};
 const IMAGE_MODELS = {
   "doubao-seedream-5-5-261028": {
+    ratioSizes: SEEDREAM_2K_SIZES,
     presets: ["1K", "1.5K", "2K"],
     minPixels: 921600,
     maxPixels: 4624220,
@@ -62,6 +75,7 @@ const IMAGE_MODELS = {
     layerImages: 100,
   },
   "doubao-seedream-5-0-pro-260628": {
+    ratioSizes: SEEDREAM_2K_SIZES,
     presets: ["1K", "1.5K", "2K"],
     minPixels: 921600,
     maxPixels: 4624220,
@@ -74,6 +88,7 @@ const IMAGE_MODELS = {
     fastPromptMode: true,
   },
   "doubao-seedream-5-0-flash-260915": {
+    ratioSizes: SEEDREAM_2K_SIZES,
     presets: ["1K", "1.5K", "2K"],
     minPixels: 921600,
     maxPixels: 4624220,
@@ -343,7 +358,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.8.0",
+  version: "1.9.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -1341,6 +1356,13 @@ export const protocols = {
         if (key !== "response_format" && Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
       }
       if (uploads.length) requestBody.image = [].concat(requestBody.image === undefined ? [] : requestBody.image, uploads);
+      const ratioSizes = imageProfile({ upstreamModel: ctx.upstreamModel, model: model }).ratioSizes;
+      if (req.aspect_ratio !== undefined && ratioSizes) {
+        if (requestBody.size !== undefined) throw new Error("aspect_ratio cannot be combined with size");
+        if (!Object.prototype.hasOwnProperty.call(ratioSizes, req.aspect_ratio))
+          throw new Error("aspect_ratio must be one of " + Object.keys(ratioSizes).join(", "));
+        requestBody.size = ratioSizes[req.aspect_ratio];
+      }
       const converted = convertImage({ model: model, requestBody: requestBody });
       if (ctx.operation === "edit" && converted.action !== "image_to_image") throw new Error("image is required");
       return { kind: "submit", model: model, action: converted.action, requestBody: requestBody };
