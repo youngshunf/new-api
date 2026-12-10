@@ -2,6 +2,7 @@ package plugins_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -235,6 +236,78 @@ func TestSoraSubmitAgnesVideoDialect(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "agnes video takes image URLs, not uploaded files")
 	})
+	// canonical 参考图生视频（宿主规范字段）对应 agnes 的 reference 模式：参考图进 images[]，参考音频进 audios[]，
+	// 顺序即 <Picture N> / <Audio N> 编号，提示词原样透传；agnes 没有 generate_audio 开关，不上送。
+	const sceneImage = "https://s3.example.com/scene.png?X-Amz-Expires=3600"
+	const roleImage = "https://s3.example.com/role.png?X-Amz-Expires=3600"
+	const voiceAudio = "https://s3.example.com/voice.mp3?X-Amz-Expires=3600"
+	referenceRequest := func(extra map[string]any) map[string]any {
+		request := map[string]any{
+			"model": "agnes-video-2.5", "prompt": "<Picture 1> 的角色走进 <Picture 2> 的场景，说话", "seconds": "6", "size": "1280x720",
+			"generation_mode": "reference_to_video", "reference_images": []any{roleImage, sceneImage},
+		}
+		for key, value := range extra {
+			request[key] = value
+		}
+		return map[string]any{"upstreamModel": "agnes-video-2.5", "requestBody": request}
+	}
+	t.Run("agnes reference images and audios become reference mode in order", func(t *testing.T) {
+		descriptor, err := submit(t, referenceRequest(map[string]any{"reference_audios": []any{voiceAudio}, "generate_audio": true}))
+		require.NoError(t, err)
+		assert.Equal(t, "https://api.agnes.example/v1/videos", descriptor["url"])
+		assert.Equal(t, map[string]any{
+			"model": "agnes-video-2.5", "prompt": "<Picture 1> 的角色走进 <Picture 2> 的场景，说话", "mode": "reference",
+			"seconds": "6", "aspect_ratio": "16:9",
+			"images": []any{roleImage, sceneImage}, "audios": []any{voiceAudio},
+		}, body(t, descriptor))
+	})
+	t.Run("agnes reference without audios sends no audios field", func(t *testing.T) {
+		descriptor, err := submit(t, referenceRequest(map[string]any{"size": "720x1280"}))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"model": "agnes-video-2.5", "prompt": "<Picture 1> 的角色走进 <Picture 2> 的场景，说话", "mode": "reference",
+			"seconds": "6", "aspect_ratio": "9:16", "images": []any{roleImage, sceneImage},
+		}, body(t, descriptor))
+	})
+	t.Run("agnes reference accepts eight images and three audios, not more", func(t *testing.T) {
+		urls := func(prefix string, n int) []any {
+			list := make([]any, 0, n)
+			for i := 0; i < n; i++ {
+				list = append(list, fmt.Sprintf("https://s3.example.com/%s%d.bin", prefix, i))
+			}
+			return list
+		}
+		descriptor, err := submit(t, referenceRequest(map[string]any{"reference_images": urls("i", 8), "reference_audios": urls("a", 3)}))
+		require.NoError(t, err)
+		assert.Len(t, body(t, descriptor)["images"], 8)
+		assert.Len(t, body(t, descriptor)["audios"], 3)
+		_, err = submit(t, referenceRequest(map[string]any{"reference_images": urls("i", 9)}))
+		require.ErrorContains(t, err, "agnes video reference_images must contain 1 to 8 URLs")
+		_, err = submit(t, referenceRequest(map[string]any{"reference_audios": urls("a", 4)}))
+		require.ErrorContains(t, err, "agnes video reference_audios must contain at most 3 URLs")
+	})
+	t.Run("agnes reference rejects missing images, non URL media and other modes before dispatch", func(t *testing.T) {
+		_, err := submit(t, referenceRequest(map[string]any{"reference_images": []any{}}))
+		require.ErrorContains(t, err, "agnes video reference_images must contain 1 to 8 URLs")
+		_, err = submit(t, referenceRequest(map[string]any{"reference_images": []any{"data:image/png;base64,AAAA"}}))
+		require.ErrorContains(t, err, "agnes video reference_images[0] must be an http(s) URL")
+		_, err = submit(t, referenceRequest(map[string]any{"reference_audios": []any{"/tmp/voice.mp3"}}))
+		require.ErrorContains(t, err, "agnes video reference_audios[0] must be an http(s) URL")
+		_, err = submit(t, referenceRequest(map[string]any{"generation_mode": "audio_to_video"}))
+		require.ErrorContains(t, err, "agnes video does not support generation_mode audio_to_video")
+		_, err = submit(t, referenceRequest(map[string]any{"first_frame": "https://s3.example.com/f.png"}))
+		require.ErrorContains(t, err, "agnes video reference_to_video cannot be combined with first_frame")
+		_, err = submit(t, referenceRequest(map[string]any{"input_reference": "https://s3.example.com/f.png"}))
+		require.ErrorContains(t, err, "agnes video reference_to_video cannot be combined with input_reference")
+	})
+	t.Run("new api gateway upstream keeps canonical reference fields", func(t *testing.T) {
+		request := referenceRequest(nil)
+		request["upstream"] = map[string]any{"kind": "new_api"}
+		descriptor, err := submit(t, request)
+		require.NoError(t, err)
+		assert.Equal(t, "reference_to_video", body(t, descriptor)["generation_mode"])
+		assert.NotContains(t, body(t, descriptor), "mode")
+	})
 	t.Run("real sora passes through unchanged", func(t *testing.T) {
 		descriptor, err := submit(t, map[string]any{
 			"upstreamModel": "sora-2",
@@ -320,4 +393,36 @@ func TestSoraAgnesMultipartFirstFrameThroughHostRequest(t *testing.T) {
 		"model": videoModel, "prompt": "海浪", "mode": "keyframe", "first_frame": frame,
 		"seconds": "4",
 	}, body)
+}
+
+// /v1/videos 的 JSON 建单带 generation_mode=reference_to_video 时，解码器必须把规范字段原样带进 requestBody，
+// 并按参考图生视频定 action；否则宿主会把它当成文生视频计，参考图字段也到不了建单钩子。
+func TestSoraOpenAIVideoDecodeCanonicalReference(t *testing.T) {
+	plugin := loadSoraPlugin(t)
+	decode := func(t *testing.T, request map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "agnes-video-2.5", "body": map[string]any{"kind": "json", "value": request},
+		})
+		require.NoError(t, err)
+		encoded, err := common.Marshal(value)
+		require.NoError(t, err)
+		var decoded map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &decoded))
+		return decoded
+	}
+	t.Run("reference_to_video keeps canonical fields and sets the action", func(t *testing.T) {
+		decoded := decode(t, map[string]any{
+			"model": "agnes-video-2.5", "prompt": "海浪", "seconds": "6", "generation_mode": "reference_to_video",
+			"reference_images": []any{"https://s3.example.com/a.png"}, "reference_audios": []any{"https://s3.example.com/a.mp3"},
+		})
+		assert.Equal(t, "reference_to_video", decoded["action"])
+		requestBody := decoded["requestBody"].(map[string]any)
+		assert.Equal(t, []any{"https://s3.example.com/a.png"}, requestBody["reference_images"])
+		assert.Equal(t, []any{"https://s3.example.com/a.mp3"}, requestBody["reference_audios"])
+	})
+	t.Run("text and first frame keep their actions", func(t *testing.T) {
+		assert.Equal(t, "text_to_video", decode(t, map[string]any{"model": "agnes-video-2.5", "prompt": "海浪"})["action"])
+		assert.Equal(t, "image_to_video", decode(t, map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "input_reference": "https://s3.example.com/f.png"})["action"])
+	})
 }
