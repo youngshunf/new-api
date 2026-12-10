@@ -426,3 +426,43 @@ func TestSoraOpenAIVideoDecodeCanonicalReference(t *testing.T) {
 		assert.Equal(t, "image_to_video", decode(t, map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "input_reference": "https://s3.example.com/f.png"})["action"])
 	})
 }
+
+// OpenAI 类型渠道上的 JSON 建单也不经插件解码器：宿主把请求体读成自己的 TaskSubmitReq 再交给建单钩子，
+// 不认识的顶层字段会被丢掉。agnes 参考图生视频的规范字段（generation_mode、reference_images、reference_audios）
+// 必须原样到达钩子，否则 agnes 只收到文生请求、参考图被静默丢弃（llm-dev 实测：9 张参考图建单成功、上游入参图数为 0）。
+func TestSoraAgnesReferenceThroughHostJSONRequest(t *testing.T) {
+	const videoModel = "agnes-video-2.5"
+	const sceneImage = "https://s3.example.com/scene.png?X-Amz-Expires=3600"
+	const voiceAudio = "https://s3.example.com/voice.mp3?X-Amz-Expires=3600"
+	request := map[string]any{
+		"model": videoModel, "prompt": "<Picture 1> 说话", "seconds": "6", "size": "1280x720", "generate_audio": true,
+		"generation_mode": "reference_to_video", "reference_images": []any{sceneImage}, "reference_audios": []any{voiceAudio},
+	}
+	encoded, err := common.Marshal(request)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		ChannelMeta:     &relaycommon.ChannelMeta{ApiKey: "agnes-key", ChannelBaseUrl: "https://api.agnes.example", UpstreamModelName: videoModel},
+		OriginModelName: videoModel,
+		TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
+	}
+	adaptor := taskplugin.New(loadSoraPlugin(t))
+	adaptor.Init(info)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", bytes.NewReader(encoded))
+	c.Request.Header.Set("Content-Type", "application/json")
+	storage, err := common.GetBodyStorage(c)
+	require.NoError(t, err)
+	c.Request.Body = io.NopCloser(storage)
+	require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+	assert.Equal(t, constant.TaskActionReferenceToVideo, info.Action, "参考图生视频不能记成 image_to_video")
+	reader, err := adaptor.BuildRequestBody(c, info)
+	require.NoError(t, err)
+	sent, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	var body map[string]any
+	require.NoError(t, common.Unmarshal(sent, &body))
+	assert.Equal(t, map[string]any{
+		"model": videoModel, "prompt": "<Picture 1> 说话", "mode": "reference", "seconds": "6", "aspect_ratio": "16:9",
+		"images": []any{sceneImage}, "audios": []any{voiceAudio},
+	}, body)
+}

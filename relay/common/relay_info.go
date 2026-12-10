@@ -1070,6 +1070,12 @@ type TaskSubmitReq struct {
 	Seconds        string         `json:"seconds,omitempty"`
 	InputReference string         `json:"input_reference,omitempty"`
 	Metadata       map[string]any `json:"metadata,omitempty"`
+	// 宿主规范视频请求的参考图生视频字段（Core 节点 /v1/videos 的 reference_to_video）：宿主不解读，只原样带给建单钩子，
+	// 不带就会被读请求体这一步丢掉，插件收到的是一个没有参考图的文生请求。类型留 any，各插件自己校验形状。
+	GenerationMode  any `json:"generation_mode,omitempty"`
+	ReferenceImages any `json:"reference_images,omitempty"`
+	ReferenceAudios any `json:"reference_audios,omitempty"`
+	GenerateAudio   any `json:"generate_audio,omitempty"`
 }
 
 func (t *TaskSubmitReq) GetPrompt() string {

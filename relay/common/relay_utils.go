@@ -308,6 +308,10 @@ func ValidateBasicTaskRequest(c *gin.Context, info *RelayInfo, action string) *d
 		req.Images = []string{req.Image}
 	}
 
+	// 规范参考图生视频的 action 就是它自己，不能记成调用方传入的默认 image_to_video。
+	if mode, _ := req.GenerationMode.(string); mode == constant.TaskActionReferenceToVideo {
+		action = constant.TaskActionReferenceToVideo
+	}
 	storeTaskRequest(c, info, action, req)
 	return nil
 }
