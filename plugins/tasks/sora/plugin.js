@@ -7,7 +7,7 @@ export const meta = {
     en: "OpenAI Sora video generation (text-to-video, image-to-video, and remix)",
     zh: "OpenAI Sora 视频生成（文生视频、图生视频、remix）",
   },
-  version: "1.1.6",
+  version: "1.1.7",
   channelTypes: [55, 1], // OpenAI-type channels natively serve sora with the same wire format
   author: { name: "QuantumNous" },
   models: ["sora-2", "sora-2-pro"],
@@ -102,15 +102,54 @@ const AGNES_ASPECT_BY_SIZE = {
   "960x960": "1:1",
 };
 
+// agnes 参考模式（文档 reference）：参考图最多 8 张、参考音频最多 3 段；素材只收公网可读地址。
+// 音频合计时长（2–12 秒）适配器看不到，交上游判；这里不截断、不转码，超出个数在建单前拒绝。
+const AGNES_REFERENCE_MAX_IMAGES = 8;
+const AGNES_REFERENCE_MAX_AUDIOS = 3;
+const AGNES_REFERENCE_FORBIDDEN_FIELDS = ["first_frame", "last_frame", "input_reference", "image"];
+
 function isAgnesVideo(ctx, model) {
   if (ctx.upstream && ctx.upstream.kind === "new_api") return false;
   return String(model || "").toLowerCase().startsWith(AGNES_VIDEO_PREFIX);
 }
 
+// 宿主规范参考图生视频（generation_mode=reference_to_video）：参考图进 images[]、参考音频进 audios[]，
+// 保持客户端顺序（顺序即提示词里 <Picture N> / <Audio N> 的编号）。提示词原样透传，不替分身编写角色与音频的对应话术
+// （agnes 文档没有把音频绑到角色的机制）。agnes 没有 generate_audio 开关，该字段不上送。
+function agnesReferenceURLs(values, name, min, max) {
+  const list = values[name];
+  if (list === undefined && min === 0) return [];
+  if (!Array.isArray(list) || list.length < min || list.length > max) {
+    throw new Error("agnes video " + name + " must contain " + (min === 0 ? "at most " + max : min + " to " + max) + " URLs");
+  }
+  return list.map(function (url, index) {
+    if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url.trim())) throw new Error("agnes video " + name + "[" + index + "] must be an http(s) URL");
+    return url.trim();
+  });
+}
+
+function agnesReferenceValues(values) {
+  if (values.generation_mode !== "reference_to_video") throw new Error("agnes video does not support generation_mode " + values.generation_mode);
+  for (const key of AGNES_REFERENCE_FORBIDDEN_FIELDS) {
+    if (values[key] !== undefined) throw new Error("agnes video reference_to_video cannot be combined with " + key);
+  }
+  const images = agnesReferenceURLs(values, "reference_images", 1, AGNES_REFERENCE_MAX_IMAGES);
+  const audios = agnesReferenceURLs(values, "reference_audios", 0, AGNES_REFERENCE_MAX_AUDIOS);
+  delete values.generation_mode;
+  delete values.reference_images;
+  delete values.reference_audios;
+  delete values.generate_audio;
+  values.mode = "reference";
+  values.images = images;
+  if (audios.length) values.audios = audios;
+}
+
 function agnesValues(values, hasFiles) {
   if (hasFiles) throw new Error("agnes video takes image URLs, not uploaded files");
   const firstFrame = values.input_reference || values.image;
-  if (!firstFrame) {
+  if (values.generation_mode !== undefined) {
+    agnesReferenceValues(values);
+  } else if (!firstFrame) {
     if (values.mode === undefined) values.mode = "text";
   } else {
     if (typeof firstFrame !== "string" || !/^https?:\/\//i.test(firstFrame)) throw new Error("agnes video first frame must be an http(s) URL");
@@ -350,7 +389,7 @@ protocols.openai_video = {
       return {
         kind: "submit",
         model: ctx.model,
-        action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
+        action: req.generation_mode === "reference_to_video" ? "reference_to_video" : req.input_reference || req.image ? "image_to_video" : "text_to_video",
         requestBody: Object.assign({}, req, { model: ctx.model }),
       };
     }
