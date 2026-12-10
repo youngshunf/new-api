@@ -214,6 +214,31 @@ func TestSoraSubmitAgnesVideoDialect(t *testing.T) {
 			"seconds":     "4",
 		}, body(t, descriptor))
 	})
+	// 节点按模型是否有声给文生与首帧请求带 generate_audio；agnes 没有该开关且拒收（400 generate_audio 不是允许的请求字段），
+	// 适配器须在所有模式统一丢弃，不能只在参考模式丢。
+	t.Run("agnes drops generate_audio in text and keyframe modes", func(t *testing.T) {
+		text, err := submit(t, map[string]any{
+			"upstreamModel": "agnes-video-2.5",
+			"requestBody":   map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "seconds": 4, "size": "1280x720", "generate_audio": true},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"model": "agnes-video-2.5", "prompt": "海浪", "mode": "text", "aspect_ratio": "16:9", "seconds": "4",
+		}, body(t, text))
+		keyframe, err := submit(t, map[string]any{
+			"upstreamModel": "agnes-video-2.5",
+			"action":        "image_to_video",
+			"requestBody": map[string]any{
+				"model": "agnes-video-2.5", "prompt": "海浪", "seconds": 4, "generate_audio": false,
+				"input_reference": "https://s3.example.com/frame.png",
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"model": "agnes-video-2.5", "prompt": "海浪", "mode": "keyframe",
+			"first_frame": "https://s3.example.com/frame.png", "seconds": "4",
+		}, body(t, keyframe))
+	})
 	t.Run("agnes first frame must be a URL", func(t *testing.T) {
 		_, err := submit(t, map[string]any{
 			"upstreamModel": "agnes-video-2.5",

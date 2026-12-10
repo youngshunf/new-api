@@ -7,7 +7,7 @@ export const meta = {
     en: "OpenAI Sora video generation (text-to-video, image-to-video, and remix)",
     zh: "OpenAI Sora 视频生成（文生视频、图生视频、remix）",
   },
-  version: "1.1.8",
+  version: "1.1.9",
   channelTypes: [55, 1], // OpenAI-type channels natively serve sora with the same wire format
   author: { name: "QuantumNous" },
   models: ["sora-2", "sora-2-pro"],
@@ -115,7 +115,7 @@ function isAgnesVideo(ctx, model) {
 
 // 宿主规范参考图生视频（generation_mode=reference_to_video）：参考图进 images[]、参考音频进 audios[]，
 // 保持客户端顺序（顺序即提示词里 <Picture N> / <Audio N> 的编号）。提示词原样透传，不替分身编写角色与音频的对应话术
-// （agnes 文档没有把音频绑到角色的机制）。agnes 没有 generate_audio 开关，该字段不上送。
+// （agnes 文档没有把音频绑到角色的机制）。agnes 没有 generate_audio 开关，该字段在所有模式都不上送（agnesValues 统一丢弃）。
 function agnesReferenceURLs(values, name, min, max) {
   const list = values[name];
   if (list === undefined && min === 0) return [];
@@ -138,7 +138,6 @@ function agnesReferenceValues(values) {
   delete values.generation_mode;
   delete values.reference_images;
   delete values.reference_audios;
-  delete values.generate_audio;
   values.mode = "reference";
   values.images = images;
   if (audios.length) values.audios = audios;
@@ -146,6 +145,8 @@ function agnesReferenceValues(values) {
 
 function agnesValues(values, hasFiles) {
   if (hasFiles) throw new Error("agnes video takes image URLs, not uploaded files");
+  // agnes 没有声音开关（成片恒带音轨），上游拒收 generate_audio；各模式统一不上送。
+  delete values.generate_audio;
   const firstFrame = values.input_reference || values.image;
   if (values.generation_mode !== undefined) {
     agnesReferenceValues(values);
