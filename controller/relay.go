@@ -802,7 +802,9 @@ func executeTaskSubmissionWith(
 		}
 
 		willRetry := decision.Action == "retry"
-		if willRetry && decision.Reason == string(service.ErrorCodeUpstreamAccountUnavailable) {
+		// 欠费与限流（429）都是上游建单前的明确拒绝：重发只能换渠道，把失败渠道排除出本次请求的候选；
+		// 没有别的渠道时 getChannel 失败，保留这次失败作为终局原因，不在同一渠道上毫秒级连发加重限流。
+		if willRetry && (decision.Reason == string(service.ErrorCodeUpstreamAccountUnavailable) || taskErr.StatusCode == http.StatusTooManyRequests) {
 			service.GetChannelConstraints(c).AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterExcludeChannel, ExcludedChannelID: channel.Id})
 			retryParam.UseHighestPriority = true
 		}
