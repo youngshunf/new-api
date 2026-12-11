@@ -139,8 +139,11 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 		sort.Strings(endpointTypes)
 		endpointTypes = slices.Compact(endpointTypes)
 
+		unitMicro, unit := creditUnitFor(item, enableGroups, groupRatio)
 		entry := dto.LlmModelInventoryEntry{
 			CreditPerMtokMicro:     creditRateFor(item, enableGroups, groupRatio),
+			CreditPerUnitMicro:     unitMicro,
+			CreditUnit:             unit,
 			ModelName:              item.ModelName,
 			SupportedEndpointTypes: endpointTypes,
 			EnableGroups:           enableGroups,
@@ -207,34 +210,56 @@ func buildModelInventory(pricing []model.Pricing, vendors []model.PricingVendor,
 	return inventory, nil
 }
 
-// creditRateFor 求一个对话模型的积分消耗速率（每百万 token 的综合 micro-credit）；算不出就缺省。
+// creditPriceInput 取出求积分价所需的表达式与分组倍率；模型不满足下发条件（见 creditRateFor 的说明）时返回 false。
 //
-// 倍率只取云端账户所在的分组（model.InternalAccountGroup）：速率必须等于这些账户实际被扣的价，
+// 倍率只取云端账户所在的分组（model.InternalAccountGroup）：积分价必须等于这些账户实际被扣的价，
 // 「启用分组里取最低」会在多个分组倍率不同时低报。模型没有对该分组开放、配了该分组的特殊倍率
-// （扣费先查「用户分组→使用分组」，速率读不到它），或带有给出不同表达式的任务插件变体
+// （扣费先查「用户分组→使用分组」，读不到它），或带有给出不同表达式的任务插件变体
 // （任务按插件覆盖价结算，模型级价不能冒充）时，宁可缺省。
-func creditRateFor(item model.Pricing, enableGroups []string, groupRatio map[string]float64) *int64 {
+func creditPriceInput(item model.Pricing, enableGroups []string, groupRatio map[string]float64) (service.CreditRateInput, bool) {
 	if item.BillingMode != billing_setting.BillingModeTieredExpr || item.BillingExpr == "" ||
 		!slices.Contains(enableGroups, model.InternalAccountGroup) {
-		return nil
+		return service.CreditRateInput{}, false
 	}
 	ratio, ok := groupRatio[model.InternalAccountGroup]
 	if !ok || !(ratio > 0) {
-		return nil
+		return service.CreditRateInput{}, false
 	}
 	if _, special := ratio_setting.GetGroupGroupRatio(model.InternalAccountGroup, model.InternalAccountGroup); special {
-		return nil
+		return service.CreditRateInput{}, false
 	}
 	for _, variant := range item.BillingPluginVariants {
 		if variant.BillingExpr != item.BillingExpr {
-			return nil
+			return service.CreditRateInput{}, false
 		}
 	}
-	micro, ok := service.ComputeCreditPerMtokMicro(service.CreditRateInput{Expression: item.BillingExpr, GroupRatio: ratio})
+	return service.CreditRateInput{Expression: item.BillingExpr, GroupRatio: ratio}, true
+}
+
+// creditRateFor 求一个对话模型的积分消耗速率（每百万 token 的综合 micro-credit）；算不出就缺省。
+func creditRateFor(item model.Pricing, enableGroups []string, groupRatio map[string]float64) *int64 {
+	input, ok := creditPriceInput(item, enableGroups, groupRatio)
+	if !ok {
+		return nil
+	}
+	micro, ok := service.ComputeCreditPerMtokMicro(input)
 	if !ok {
 		return nil
 	}
 	return &micro
+}
+
+// creditUnitFor 求一个图片或视频模型的单位积分价（设计 §7.5）；算不出就缺省，两个键成对给出。
+func creditUnitFor(item model.Pricing, enableGroups []string, groupRatio map[string]float64) (*int64, string) {
+	input, ok := creditPriceInput(item, enableGroups, groupRatio)
+	if !ok {
+		return nil, ""
+	}
+	micro, unit, ok := service.ComputeCreditPerUnitMicro(input)
+	if !ok || unit == "" {
+		return nil, ""
+	}
+	return &micro, unit
 }
 
 // modelInventoryRevision 对快照取 sha256。

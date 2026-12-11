@@ -56,6 +56,11 @@ type LlmModelInventoryEntry struct {
 	// 单位 micro-credit（1e-5 积分），与扣费同一个求值器算出（设计 §7）。界面以标准质量档的平均值为 1x 显示「Nx」。
 	// 只给对话模型；算不出时缺省，不填默认值。
 	CreditPerMtokMicro *int64 `json:"credit_per_mtok_micro,omitempty"`
+	// CreditPerUnitMicro 与 CreditUnit 成对出现：图片每张或视频每秒的约略积分价，单位 micro-credit（设计 §7.5）。
+	// 数量取 1、分辨率取最高档，只求大概，不是精确价。算不出时两个键都缺省；与 CreditPerMtokMicro 互斥。
+	CreditPerUnitMicro *int64 `json:"credit_per_unit_micro,omitempty"`
+	// CreditUnit 取值 `image` 或 `second`。
+	CreditUnit string `json:"credit_unit,omitempty"`
 }
 
 // LlmInventoryVendor 是供应商信息，供平台填 `llm.model_profile.vendor`。

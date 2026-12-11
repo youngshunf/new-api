@@ -294,6 +294,98 @@ func TestModelInventoryCarriesCreditRate(t *testing.T) {
 	})
 }
 
+// 图片与视频的单位积分价随库存下发：成对给出，只给不读 token 的单位计价模型，与对话速率互斥（设计 §7.5）。
+func TestModelInventoryCarriesCreditPerUnit(t *testing.T) {
+	const (
+		wan    = `u("resolution") == "720P" ? tier("720P", u("seconds") * 0.083333) : tier("1080P", u("seconds") * 0.138889)`
+		qwen   = `tier("image", u("image_count") * 0.027778)`
+		sonnet = `tier("base", p * 2 + c * 10 + cr * 0.1 + cc * 2.5 + cc1h * 4)`
+	)
+	row := func(name, expression string, mutate func(*model.Pricing)) model.Pricing {
+		entry := model.Pricing{
+			ModelName:              name,
+			EnableGroup:            []string{"vip", "default"},
+			SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI},
+			BillingMode:            "tiered_expr",
+			BillingExpr:            expression,
+		}
+		if mutate != nil {
+			mutate(&entry)
+		}
+		return entry
+	}
+	build := func(rows []model.Pricing, groups map[string]float64) map[string]dto.LlmModelInventoryEntry {
+		inventory := buildSampleInventory(t, rows, sampleVendors(), sampleEndpoints(), groups)
+		byName := map[string]dto.LlmModelInventoryEntry{}
+		for _, entry := range inventory.Models {
+			byName[entry.ModelName] = entry
+		}
+		return byName
+	}
+	ratios := map[string]float64{"default": 180, "vip": 180}
+	rows := []model.Pricing{
+		row("wan2.7-t2v", wan, nil),
+		row("qwen-image-2.0", qwen, nil),
+		row("claude-sonnet-5-5", sonnet, nil),
+		{ModelName: "legacy-ratio", EnableGroup: []string{"default"}, SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI}, ModelRatio: 2.5},
+	}
+
+	byName := build(rows, ratios)
+	require.NotNil(t, byName["wan2.7-t2v"].CreditPerUnitMicro)
+	assert.Equal(t, int64(2500002), *byName["wan2.7-t2v"].CreditPerUnitMicro)
+	assert.Equal(t, "second", byName["wan2.7-t2v"].CreditUnit)
+	require.NotNil(t, byName["qwen-image-2.0"].CreditPerUnitMicro)
+	assert.Equal(t, int64(500004), *byName["qwen-image-2.0"].CreditPerUnitMicro)
+	assert.Equal(t, "image", byName["qwen-image-2.0"].CreditUnit)
+	assert.Nil(t, byName["wan2.7-t2v"].CreditPerMtokMicro, "媒体模型没有对话速率")
+	assert.Nil(t, byName["claude-sonnet-5-5"].CreditPerUnitMicro, "对话模型没有单位价")
+	assert.Empty(t, byName["claude-sonnet-5-5"].CreditUnit)
+	assert.Nil(t, byName["legacy-ratio"].CreditPerUnitMicro)
+	assert.Empty(t, byName["legacy-ratio"].CreditUnit)
+
+	t.Run("缺省时两个键都不出现在 JSON 里", func(t *testing.T) {
+		payload, err := common.Marshal(byName["claude-sonnet-5-5"])
+		require.NoError(t, err)
+		assert.NotContains(t, string(payload), "credit_per_unit_micro")
+		assert.NotContains(t, string(payload), "credit_unit")
+		payload, err = common.Marshal(byName["qwen-image-2.0"])
+		require.NoError(t, err)
+		assert.Contains(t, string(payload), `"credit_per_unit_micro":500004`)
+		assert.Contains(t, string(payload), `"credit_unit":"image"`)
+	})
+
+	t.Run("倍率取 default 分组，没开放 default 或没配倍率整项缺省", func(t *testing.T) {
+		mixed := build(rows, map[string]float64{"default": 180, "vip": 90})
+		assert.Equal(t, int64(500004), *mixed["qwen-image-2.0"].CreditPerUnitMicro)
+		onlyVip := build([]model.Pricing{row("qwen-image-2.0", qwen, func(item *model.Pricing) { item.EnableGroup = []string{"vip"} })}, ratios)
+		assert.Nil(t, onlyVip["qwen-image-2.0"].CreditPerUnitMicro)
+		assert.Empty(t, onlyVip["qwen-image-2.0"].CreditUnit)
+		noRatio := build(rows, map[string]float64{"vip": 180})
+		assert.Nil(t, noRatio["qwen-image-2.0"].CreditPerUnitMicro)
+		assert.Empty(t, noRatio["qwen-image-2.0"].CreditUnit)
+	})
+
+	t.Run("任务插件给了不同的覆盖价：模型级价不能冒充", func(t *testing.T) {
+		override := build([]model.Pricing{row("qwen-image-2.0", qwen, func(item *model.Pricing) {
+			item.BillingPluginVariants = []model.PricingPluginVariant{{PluginKey: "alibaba", BillingExpr: `tier("image", u("image_count") * 0.5)`}}
+		})}, ratios)
+		assert.Nil(t, override["qwen-image-2.0"].CreditPerUnitMicro)
+		assert.Empty(t, override["qwen-image-2.0"].CreditUnit)
+		same := build([]model.Pricing{row("qwen-image-2.0", qwen, func(item *model.Pricing) {
+			item.BillingPluginVariants = []model.PricingPluginVariant{{PluginKey: "alibaba", BillingExpr: qwen}}
+		})}, ratios)
+		require.NotNil(t, same["qwen-image-2.0"].CreditPerUnitMicro)
+	})
+
+	t.Run("单位价进了摘要：只改分组倍率，摘要也要变", func(t *testing.T) {
+		digest := func(groups map[string]float64) string {
+			return buildSampleInventory(t, rows, sampleVendors(), sampleEndpoints(), groups).SourceDigest
+		}
+		assert.Equal(t, digest(ratios), digest(ratios))
+		assert.NotEqual(t, digest(ratios), digest(map[string]float64{"default": 90, "vip": 180}))
+	})
+}
+
 // 库存是**完整**库存：不按可用分组裁剪，也不丢掉当前登录用户看不到的模型。
 // /api/pricing 那条要裁剪，因为它回答「这个人能看到什么」；本接口回答「这台机器上有什么」。
 func TestModelInventoryKeepsGroupsThatNoSingleUserCouldSee(t *testing.T) {

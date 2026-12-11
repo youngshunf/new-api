@@ -114,9 +114,11 @@ type cachedEntry struct {
 	prog          *vm.Program
 	usedVars      map[string]bool
 	usedUsageKeys map[string]bool
-	requestRules  []RequestRuleTrace
-	version       int
-	fixedPricing  bool
+	// stringLiterals 是表达式里出现过的全部字符串字面量（去重、按字典序），含 u("key") 的 key。
+	stringLiterals []string
+	requestRules   []RequestRuleTrace
+	version        int
+	fixedPricing   bool
 }
 
 var (
@@ -220,12 +222,13 @@ func compileEntryFromCacheByHash(exprStr, hash string) (*cachedEntry, error) {
 	}
 
 	entry := &cachedEntry{
-		prog:          prog,
-		usedVars:      extractUsedVars(prog),
-		usedUsageKeys: extractUsedUsageKeys(prog),
-		requestRules:  patcher.requestRules,
-		version:       version,
-		fixedPricing:  fixedPricing,
+		prog:           prog,
+		usedVars:       extractUsedVars(prog),
+		usedUsageKeys:  extractUsedUsageKeys(prog),
+		stringLiterals: extractStringLiterals(prog),
+		requestRules:   patcher.requestRules,
+		version:        version,
+		fixedPricing:   fixedPricing,
 	}
 	cacheMu.Lock()
 	if len(cache) >= maxCacheSize {
@@ -289,6 +292,37 @@ func extractUsedUsageKeys(prog *vm.Program) map[string]bool {
 		return false
 	})
 	return keys
+}
+
+func extractStringLiterals(prog *vm.Program) []string {
+	seen := make(map[string]bool)
+	ast.Find(prog.Node(), func(node ast.Node) bool {
+		if literal, ok := node.(*ast.StringNode); ok {
+			seen[literal.Value] = true
+		}
+		return false
+	})
+	literals := make([]string, 0, len(seen))
+	for value := range seen {
+		literals = append(literals, value)
+	}
+	slices.Sort(literals)
+	return literals
+}
+
+// UsedStringLiterals 返回表达式里出现过的全部字符串字面量（去重、按字典序），
+// 包括 u("key") 的 key 与 tier("name", ...) 的档名。展示求值用它枚举枚举型用量（如分辨率）可能取的值；
+// 编译不过或表达式为空返回 nil。返回的切片是副本，调用方可随意修改。
+func UsedStringLiterals(exprStr string) []string {
+	if exprStr == "" {
+		return nil
+	}
+	hash := ExprHashString(exprStr)
+	entry, err := compileEntryFromCacheByHash(exprStr, hash)
+	if err != nil {
+		return nil
+	}
+	return slices.Clone(entry.stringLiterals)
 }
 
 // UsedVars returns the set of identifier names referenced by an expression.
