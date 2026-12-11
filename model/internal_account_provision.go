@@ -26,6 +26,8 @@ const (
 	InternalAccountGroup                 = "default"
 	internalAccountUsernamePrefix        = "iap-"
 	internalAccountProvisionKeyMaxLength = 64
+	// 企业席位号上界；core 的席位号远小于它，越界视为畸形请求。
+	internalAccountSeatNoMax = 100_000
 )
 
 var (
@@ -37,12 +39,18 @@ var (
 // workspace_key / workspace_kind 只用于对账与运营查询，不参与鉴权、扣费与限额；
 // 旧 core 开户不带这两项时存 NULL，首次带值时写入，之后不变。
 // 企业一个空间有多个席位账户，workspace_key 不建唯一约束。
+//
+// AccountRef 是唤星账户主体的稳定键，同时就是 NewAPI 用户名：个人空间为 workspace_key，
+// 企业席位为 "<workspace_key>.s<seat_no>"。它建唯一约束，保证一个主体只对应一个 NewAPI 用户，
+// 即使 core 侧的 provision_key 丢了也不会重复开户。同键的后续 provision_key 只作为映射行
+// （AccountRef 为 NULL）指向同一个用户。旧调用不带稳定键时存 NULL。
 type InternalAccountProvision struct {
 	Id            int     `json:"id"`
 	ProvisionKey  string  `json:"provision_key" gorm:"type:varchar(64);uniqueIndex;not null"`
 	UserId        int     `json:"user_id" gorm:"column:user_id;index;not null"`
 	WorkspaceKey  *string `json:"workspace_key" gorm:"column:workspace_key;type:varchar(106)"`
 	WorkspaceKind *string `json:"workspace_kind" gorm:"column:workspace_kind;type:varchar(16)"`
+	AccountRef    *string `json:"account_ref" gorm:"column:account_ref;type:varchar(150);uniqueIndex"`
 	CreatedTime   int64   `json:"created_time" gorm:"autoCreateTime;column:created_time"`
 }
 
@@ -50,12 +58,32 @@ type InternalAccountProvision struct {
 type InternalAccountWorkspace struct {
 	Key  string
 	Kind string
+	// Seat 仅企业席位账户有值。
+	Seat *int
 }
 
-// ValidateInternalAccountWorkspace 校验开户请求里的空间两项：要么都给、要么都不给。
-// 都不给返回 nil。
-func ValidateInternalAccountWorkspace(workspaceKey *string, workspaceKind *string) (*InternalAccountWorkspace, *InternalAccountError) {
+// AccountRef 返回稳定键；个人空间与带席位号的企业账户有，企业缺席位号（旧 core）返回空串。
+func (w *InternalAccountWorkspace) AccountRef() string {
+	switch {
+	case w == nil:
+		return ""
+	case w.Kind == InternalAccountWorkspaceKindPersonal:
+		return w.Key
+	case w.Seat != nil:
+		return fmt.Sprintf("%s.s%d", w.Key, *w.Seat)
+	default:
+		return ""
+	}
+}
+
+// ValidateInternalAccountWorkspace 校验开户请求里的空间项：workspace_key 与 workspace_kind 要么都给、
+// 要么都不给；seat_no 只许企业带，且必须在已声明空间时才能出现。都不给返回 nil。
+func ValidateInternalAccountWorkspace(workspaceKey *string, workspaceKind *string, seatNo *int) (*InternalAccountWorkspace, *InternalAccountError) {
 	if workspaceKey == nil && workspaceKind == nil {
+		if seatNo != nil {
+			return nil, internalAccountError(http.StatusBadRequest, InternalAccountErrorInvalidRequest, false,
+				"seat_no requires workspace_key and workspace_kind")
+		}
 		return nil, nil
 	}
 	if workspaceKey == nil || workspaceKind == nil {
@@ -70,7 +98,17 @@ func ValidateInternalAccountWorkspace(workspaceKey *string, workspaceKind *strin
 		return nil, internalAccountError(http.StatusBadRequest, InternalAccountErrorInvalidRequest, false,
 			"workspace_kind must be personal or enterprise")
 	}
-	return &InternalAccountWorkspace{Key: *workspaceKey, Kind: *workspaceKind}, nil
+	if seatNo != nil {
+		if *workspaceKind != InternalAccountWorkspaceKindEnterprise {
+			return nil, internalAccountError(http.StatusBadRequest, InternalAccountErrorInvalidRequest, false,
+				"seat_no is only allowed for enterprise workspaces")
+		}
+		if *seatNo < 1 || *seatNo > internalAccountSeatNoMax {
+			return nil, internalAccountError(http.StatusBadRequest, InternalAccountErrorInvalidRequest, false,
+				"seat_no must be between 1 and %d", internalAccountSeatNoMax)
+		}
+	}
+	return &InternalAccountWorkspace{Key: *workspaceKey, Kind: *workspaceKind, Seat: seatNo}, nil
 }
 
 type InternalAccountError struct {
@@ -128,10 +166,46 @@ func ProvisionInternalAccount(provisionKey string, workspace *InternalAccountWor
 			return reconcileErr
 		}
 
+		accountRef := workspace.AccountRef()
+		// 稳定键已开过户：同一个唤星主体只对应一个 NewAPI 用户，这次的 provision_key 只记一行映射。
+		if accountRef != "" {
+			var owner InternalAccountProvision
+			byRef := tx.Where("account_ref = ?", accountRef).Limit(1).Find(&owner)
+			if byRef.Error != nil {
+				return byRef.Error
+			}
+			if byRef.RowsAffected > 0 {
+				if owner.WorkspaceKey == nil || owner.WorkspaceKind == nil ||
+					*owner.WorkspaceKey != workspace.Key || *owner.WorkspaceKind != workspace.Kind {
+					conflictErr = internalAccountError(http.StatusConflict, InternalAccountErrorIdempotencyConflict, false,
+						"account_ref %s was already provisioned for a different workspace", accountRef)
+					return nil
+				}
+				mapping := InternalAccountProvision{
+					ProvisionKey: validatedKey, UserId: owner.UserId,
+					WorkspaceKey: &workspace.Key, WorkspaceKind: &workspace.Kind,
+				}
+				createdMapping := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&mapping)
+				if createdMapping.Error != nil {
+					return createdMapping.Error
+				}
+				if createdMapping.RowsAffected == 0 {
+					return errInternalAccountProvisionRace
+				}
+				userId = owner.UserId
+				return nil
+			}
+		}
+		username := internalAccountUsername(validatedKey)
+		displayName := "Cloud Account"
+		if accountRef != "" {
+			username = accountRef
+			displayName = internalAccountDisplayName(workspace)
+		}
 		user := User{
-			Username:    internalAccountUsername(validatedKey),
+			Username:    username,
 			Password:    "",
-			DisplayName: "Cloud Account",
+			DisplayName: displayName,
 			Role:        common.RoleCommonUser,
 			Status:      common.UserStatusEnabled,
 			Group:       InternalAccountGroup,
@@ -149,6 +223,9 @@ func ProvisionInternalAccount(provisionKey string, workspace *InternalAccountWor
 		if workspace != nil {
 			record.WorkspaceKey = &workspace.Key
 			record.WorkspaceKind = &workspace.Kind
+		}
+		if accountRef != "" {
+			record.AccountRef = &accountRef
 		}
 		createdRecord := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
 		if createdRecord.Error != nil {
@@ -187,6 +264,10 @@ func reconcileInternalAccountWorkspace(tx *gorm.DB, existing InternalAccountProv
 	if workspace == nil {
 		return nil, nil
 	}
+	if existing.AccountRef != nil && *existing.AccountRef != workspace.AccountRef() {
+		return internalAccountError(http.StatusConflict, InternalAccountErrorIdempotencyConflict, false,
+			"provision_key %s was already provisioned for a different workspace", existing.ProvisionKey), nil
+	}
 	if existing.WorkspaceKey == nil && existing.WorkspaceKind == nil {
 		// 只在仍为空时写入；并发补写不同值时由下面的重读判冲突。
 		backfill := tx.Model(&InternalAccountProvision{}).
@@ -214,6 +295,14 @@ func reconcileInternalAccountWorkspace(tx *gorm.DB, existing InternalAccountProv
 func internalAccountProvisionDigest(provisionKey string) string {
 	sum := sha256.Sum256([]byte(provisionKey))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// internalAccountDisplayName 给运维看的显示名：空间种类与席位号，不放手机号或邮箱。
+func internalAccountDisplayName(workspace *InternalAccountWorkspace) string {
+	if workspace.Seat != nil {
+		return fmt.Sprintf("enterprise seat %d", *workspace.Seat)
+	}
+	return workspace.Kind
 }
 
 func internalAccountUsername(provisionKey string) string {

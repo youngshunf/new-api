@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -51,6 +52,10 @@ func TestPostInternalAccountRejectsStrictBodyViolations(t *testing.T) {
 		`{"provision_key":"ok","workspace_key":"ws_abc","workspace_kind":"personal"}`,
 		`{"provision_key":"ok","workspace_key":null,"workspace_kind":"personal"}`,
 		`{"provision_key":"ok","workspace_key":7,"workspace_kind":"personal"}`,
+		`{"provision_key":"ok","seat_no":1}`,
+		`{"provision_key":"ok","workspace_key":"workspace_abc","workspace_kind":"personal","seat_no":1}`,
+		`{"provision_key":"ok","workspace_key":"workspace_abc","workspace_kind":"enterprise","seat_no":0}`,
+		`{"provision_key":"ok","workspace_key":"workspace_abc","workspace_kind":"enterprise","seat_no":"1"}`,
 	}
 	for _, body := range cases {
 		t.Run(body, func(t *testing.T) {
@@ -125,4 +130,24 @@ func TestPostInternalAccountRecordsWorkspaceAndRejectsConflictingReplay(t *testi
 	conflict := performInternalAccountRequest(`{"provision_key":"controller-seat","workspace_key":"workspace_ent_43","workspace_kind":"enterprise"}`)
 	assert.Equal(t, http.StatusConflict, conflict.Code)
 	assert.Contains(t, conflict.Body.String(), `"code":"idempotency_conflict"`)
+}
+
+// seat_no 上 wire：企业席位账户的 NewAPI 用户名是 <workspace_key>.s<seat_no>，同席位换 provision_key 返回同一用户。
+func TestPostInternalAccountSeatNoDrivesStableUsername(t *testing.T) {
+	setupInternalAccountControllerDB(t)
+	provision := func(key string, seat int) int {
+		body := fmt.Sprintf(`{"provision_key":%q,"workspace_key":"workspace_ent_seat","workspace_kind":"enterprise","seat_no":%d}`, key, seat)
+		recorder := performInternalAccountRequest(body)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var out map[string]int
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &out))
+		return out["newapi_user_id"]
+	}
+	seat1 := provision("controller-seat-1", 1)
+	assert.Equal(t, seat1, provision("controller-seat-1-regenerated", 1))
+	assert.NotEqual(t, seat1, provision("controller-seat-2", 2))
+
+	var user model.User
+	require.NoError(t, model.DB.Where("id = ?", seat1).First(&user).Error)
+	assert.Equal(t, "workspace_ent_seat.s1", user.Username)
 }

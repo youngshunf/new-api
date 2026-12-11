@@ -425,3 +425,15 @@ func RevokeRelayLease(externalLeaseId string) (*Token, *RelayLeaseError) {
 	}
 	return existing, nil
 }
+
+// DeleteExpiredRelayLeases 物理删除到期早于 expiredBefore（Unix 秒）的 Relay lease 令牌，
+// 含撤销墓碑（软删除行），返回删除条数。
+//
+// 只动名字带 lease 前缀且设了期限的令牌，用户自建令牌（名字不带前缀）与永不过期令牌（expired_time = -1）一概不碰。
+// 调用方要给足宽限：未到宽限的墓碑继续挡住同一 external_lease_id 的重复 PUT（设计：撤销后不可复活）。
+func DeleteExpiredRelayLeases(expiredBefore int64) (int64, error) {
+	result := DB.Unscoped().
+		Where("name LIKE ? AND expired_time > 0 AND expired_time < ?", relayLeaseNamePrefix+"%", expiredBefore).
+		Delete(&Token{})
+	return result.RowsAffected, result.Error
+}

@@ -458,6 +458,7 @@ func TestValidateInternalAccountWorkspace(t *testing.T) {
 		name    string
 		key     *string
 		kind    *string
+		seat    *int
 		want    *InternalAccountWorkspace
 		invalid bool
 	}{
@@ -472,10 +473,15 @@ func TestValidateInternalAccountWorkspace(t *testing.T) {
 		{name: "key suffix too short", key: ptr("workspace_ab"), kind: ptr("personal"), invalid: true},
 		{name: "key suffix too long", key: ptr("workspace_" + strings.Repeat("a", 97)), kind: ptr("personal"), invalid: true},
 		{name: "key illegal char", key: ptr("workspace_ab.c"), kind: ptr("personal"), invalid: true},
+		{name: "enterprise seat", key: ptr("workspace_abc"), kind: ptr("enterprise"), seat: intPtr(3), want: &InternalAccountWorkspace{Key: "workspace_abc", Kind: "enterprise", Seat: intPtr(3)}},
+		{name: "personal with seat", key: ptr("workspace_abc"), kind: ptr("personal"), seat: intPtr(1), invalid: true},
+		{name: "seat without workspace", seat: intPtr(1), invalid: true},
+		{name: "seat zero", key: ptr("workspace_abc"), kind: ptr("enterprise"), seat: intPtr(0), invalid: true},
+		{name: "seat over limit", key: ptr("workspace_abc"), kind: ptr("enterprise"), seat: intPtr(internalAccountSeatNoMax + 1), invalid: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ValidateInternalAccountWorkspace(tc.key, tc.kind)
+			got, err := ValidateInternalAccountWorkspace(tc.key, tc.kind, tc.seat)
 			if tc.invalid {
 				require.NotNil(t, err)
 				assert.Equal(t, http.StatusBadRequest, err.HTTPStatus)
@@ -486,4 +492,113 @@ func TestValidateInternalAccountWorkspace(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func intPtr(value int) *int { return &value }
+
+// 个人空间：用户名就是 workspace_key，同一空间换一把 provision_key 再来仍是同一个用户，不重复开户。
+func TestProvisionInternalAccountPersonalUsesWorkspaceKeyAsUsernameAndDedupesAcrossProvisionKeys(t *testing.T) {
+	truncateTables(t)
+	workspace := &InternalAccountWorkspace{Key: "workspace_yvy8rgmasv9qfqwpk297nmm2gm", Kind: InternalAccountWorkspaceKindPersonal}
+
+	first, err := ProvisionInternalAccount("key-from-core-before-db-loss", workspace)
+	require.Nil(t, err)
+	second, err := ProvisionInternalAccount("key-from-core-after-db-loss", workspace)
+	require.Nil(t, err)
+
+	assert.Equal(t, first, second, "同一唤星空间只对应一个 NewAPI 用户")
+	var user User
+	require.NoError(t, DB.Where("id = ?", first).First(&user).Error)
+	assert.Equal(t, "workspace_yvy8rgmasv9qfqwpk297nmm2gm", user.Username)
+	assert.Equal(t, "personal", user.DisplayName)
+	var userCount int64
+	require.NoError(t, DB.Model(&User{}).Count(&userCount).Error)
+	assert.Equal(t, int64(1), userCount)
+	// 第二把 key 只留映射行，稳定键唯一列只在首行。
+	var withRef int64
+	require.NoError(t, DB.Model(&InternalAccountProvision{}).Where("account_ref IS NOT NULL").Count(&withRef).Error)
+	assert.Equal(t, int64(1), withRef)
+	var mappings int64
+	require.NoError(t, DB.Model(&InternalAccountProvision{}).Where("user_id = ?", first).Count(&mappings).Error)
+	assert.Equal(t, int64(2), mappings)
+	replay, err := ProvisionInternalAccount("key-from-core-after-db-loss", workspace)
+	require.Nil(t, err)
+	assert.Equal(t, first, replay, "映射行按 provision_key 重放仍返回同一用户")
+}
+
+// 企业席位：每个席位一个用户，用户名是 <workspace_key>.s<seat_no>，不同席位互不合并。
+func TestProvisionInternalAccountEnterpriseSeatsGetOneUserEach(t *testing.T) {
+	truncateTables(t)
+	seat1 := &InternalAccountWorkspace{Key: "workspace_fjec7j9phs3b8pxnya7r42h0wm", Kind: InternalAccountWorkspaceKindEnterprise, Seat: intPtr(1)}
+	seat2 := &InternalAccountWorkspace{Key: "workspace_fjec7j9phs3b8pxnya7r42h0wm", Kind: InternalAccountWorkspaceKindEnterprise, Seat: intPtr(2)}
+
+	first, err := ProvisionInternalAccount("seat-key-1", seat1)
+	require.Nil(t, err)
+	second, err := ProvisionInternalAccount("seat-key-2", seat2)
+	require.Nil(t, err)
+	again, err := ProvisionInternalAccount("seat-key-1-lost-and-regenerated", seat1)
+	require.Nil(t, err)
+
+	assert.NotEqual(t, first, second)
+	assert.Equal(t, first, again)
+	var user User
+	require.NoError(t, DB.Where("id = ?", second).First(&user).Error)
+	assert.Equal(t, "workspace_fjec7j9phs3b8pxnya7r42h0wm.s2", user.Username)
+	assert.Equal(t, "enterprise seat 2", user.DisplayName)
+}
+
+// 稳定键已被别的空间种类占用或 provision_key 被挪到别的席位：409，不静默并入。
+func TestProvisionInternalAccountStableKeyConflicts(t *testing.T) {
+	truncateTables(t)
+	seat1 := &InternalAccountWorkspace{Key: "workspace_abc123", Kind: InternalAccountWorkspaceKindEnterprise, Seat: intPtr(1)}
+	_, err := ProvisionInternalAccount("seat-key-1", seat1)
+	require.Nil(t, err)
+
+	moved := &InternalAccountWorkspace{Key: "workspace_abc123", Kind: InternalAccountWorkspaceKindEnterprise, Seat: intPtr(2)}
+	_, conflictErr := ProvisionInternalAccount("seat-key-1", moved)
+	require.NotNil(t, conflictErr)
+	assert.Equal(t, http.StatusConflict, conflictErr.HTTPStatus)
+	assert.Equal(t, InternalAccountErrorIdempotencyConflict, conflictErr.Code)
+
+	// 个人稳定键等于 workspace_key，企业席位键带 .s<n> 后缀，两者在字符集上不会撞；
+	// 同一 workspace_key 若先后以不同种类声明，个人键占了就拒绝。
+	personal := &InternalAccountWorkspace{Key: "workspace_personal1", Kind: InternalAccountWorkspaceKindPersonal}
+	_, err = ProvisionInternalAccount("personal-key-1", personal)
+	require.Nil(t, err)
+	asEnterprise := &InternalAccountWorkspace{Key: "workspace_personal1", Kind: InternalAccountWorkspaceKindEnterprise}
+	_, noRefErr := ProvisionInternalAccount("personal-key-2", asEnterprise)
+	require.Nil(t, noRefErr, "旧 core 的企业开户不带席位号，不进稳定键约束")
+	var userCount int64
+	require.NoError(t, DB.Model(&User{}).Count(&userCount).Error)
+	assert.Equal(t, int64(3), userCount)
+}
+
+// 并发：同一稳定键、不同 provision_key 同时开户，收敛成一个用户（失败方只许是可重试错误）。
+func TestConcurrentProvisionInternalAccountSameStableKeyConvergesToOneUser(t *testing.T) {
+	truncateTables(t)
+	workspace := &InternalAccountWorkspace{Key: "workspace_race12345", Kind: InternalAccountWorkspaceKindPersonal}
+	const workers = 8
+	var wg sync.WaitGroup
+	results := make([]int, workers)
+	errs := make([]*InternalAccountError, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for attempt := 0; attempt < 5; attempt++ {
+				results[i], errs[i] = ProvisionInternalAccount(fmt.Sprintf("race-key-%d", i), workspace)
+				if errs[i] == nil || !errs[i].Retryable {
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		require.Nil(t, errs[i])
+		assert.Equal(t, results[0], results[i])
+	}
+	var userCount int64
+	require.NoError(t, DB.Model(&User{}).Count(&userCount).Error)
+	assert.Equal(t, int64(1), userCount)
 }

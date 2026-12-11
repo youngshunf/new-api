@@ -418,6 +418,7 @@ func InitResources() error {
 	}
 
 	service.StartAuthArtifactCleanup()
+	service.StartRelayLeaseCleanup()
 
 	return nil
 }

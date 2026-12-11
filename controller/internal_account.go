@@ -16,17 +16,20 @@ import (
 
 const maxInternalAccountRequestBody = 1024
 
-// workspace_key / workspace_kind 可选：llm-dev 多会话共享，必填会拒掉未升级 core 的开户。
+// workspace_key / workspace_kind / seat_no 可选：llm-dev 多会话共享，必填会拒掉未升级 core 的开户。
+// seat_no 只给企业席位账户，与 workspace_key 一起决定稳定键与 NewAPI 用户名。
 type internalAccountProvisionRequest struct {
 	ProvisionKey  string  `json:"provision_key"`
 	WorkspaceKey  *string `json:"workspace_key,omitempty"`
 	WorkspaceKind *string `json:"workspace_kind,omitempty"`
+	SeatNo        *int    `json:"seat_no,omitempty"`
 }
 
 var internalAccountProvisionAllowedFields = map[string]struct{}{
 	"provision_key":  {},
 	"workspace_key":  {},
 	"workspace_kind": {},
+	"seat_no":        {},
 }
 
 func decodeInternalAccountProvisionRequest(c *gin.Context) (*internalAccountProvisionRequest, error) {
@@ -66,7 +69,7 @@ func PostInternalAccount(c *gin.Context) {
 		middleware.AbortWithInternalServiceError(c, http.StatusBadRequest, model.InternalAccountErrorInvalidRequest, decodeErr.Error(), false)
 		return
 	}
-	workspace, workspaceErr := model.ValidateInternalAccountWorkspace(req.WorkspaceKey, req.WorkspaceKind)
+	workspace, workspaceErr := model.ValidateInternalAccountWorkspace(req.WorkspaceKey, req.WorkspaceKind, req.SeatNo)
 	if workspaceErr != nil {
 		abortWithInternalAccountError(c, workspaceErr)
 		return
