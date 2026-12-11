@@ -153,90 +153,93 @@ func ProvisionInternalAccount(provisionKey string, workspace *InternalAccountWor
 
 	var userId int
 	var conflictErr *InternalAccountError
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var existing InternalAccountProvision
-		found := tx.Where("provision_key = ?", validatedKey).Limit(1).Find(&existing)
-		if found.Error != nil {
-			return found.Error
-		}
-		if found.RowsAffected > 0 {
-			userId = existing.UserId
-			conflict, reconcileErr := reconcileInternalAccountWorkspace(tx, existing, workspace)
-			conflictErr = conflict
-			return reconcileErr
-		}
-
-		accountRef := workspace.AccountRef()
-		// 稳定键已开过户：同一个唤星主体只对应一个 NewAPI 用户，这次的 provision_key 只记一行映射。
-		if accountRef != "" {
-			var owner InternalAccountProvision
-			byRef := tx.Where("account_ref = ?", accountRef).Limit(1).Find(&owner)
-			if byRef.Error != nil {
-				return byRef.Error
+	run := func() error {
+		return DB.Transaction(func(tx *gorm.DB) error {
+			var existing InternalAccountProvision
+			found := tx.Where("provision_key = ?", validatedKey).Limit(1).Find(&existing)
+			if found.Error != nil {
+				return found.Error
 			}
-			if byRef.RowsAffected > 0 {
-				if owner.WorkspaceKey == nil || owner.WorkspaceKind == nil ||
-					*owner.WorkspaceKey != workspace.Key || *owner.WorkspaceKind != workspace.Kind {
-					conflictErr = internalAccountError(http.StatusConflict, InternalAccountErrorIdempotencyConflict, false,
-						"account_ref %s was already provisioned for a different workspace", accountRef)
+			if found.RowsAffected > 0 {
+				userId = existing.UserId
+				conflict, reconcileErr := reconcileInternalAccountWorkspace(tx, existing, workspace)
+				conflictErr = conflict
+				return reconcileErr
+			}
+
+			accountRef := workspace.AccountRef()
+			// 稳定键已开过户：同一个唤星主体只对应一个 NewAPI 用户，这次的 provision_key 只记一行映射。
+			if accountRef != "" {
+				var owner InternalAccountProvision
+				byRef := tx.Where("account_ref = ?", accountRef).Limit(1).Find(&owner)
+				if byRef.Error != nil {
+					return byRef.Error
+				}
+				if byRef.RowsAffected > 0 {
+					if owner.WorkspaceKey == nil || owner.WorkspaceKind == nil ||
+						*owner.WorkspaceKey != workspace.Key || *owner.WorkspaceKind != workspace.Kind {
+						conflictErr = internalAccountError(http.StatusConflict, InternalAccountErrorIdempotencyConflict, false,
+							"account_ref %s was already provisioned for a different workspace", accountRef)
+						return nil
+					}
+					mapping := InternalAccountProvision{
+						ProvisionKey: validatedKey, UserId: owner.UserId,
+						WorkspaceKey: &workspace.Key, WorkspaceKind: &workspace.Kind,
+					}
+					createdMapping := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&mapping)
+					if createdMapping.Error != nil {
+						return createdMapping.Error
+					}
+					if createdMapping.RowsAffected == 0 {
+						return errInternalAccountProvisionRace
+					}
+					userId = owner.UserId
 					return nil
 				}
-				mapping := InternalAccountProvision{
-					ProvisionKey: validatedKey, UserId: owner.UserId,
-					WorkspaceKey: &workspace.Key, WorkspaceKind: &workspace.Kind,
-				}
-				createdMapping := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&mapping)
-				if createdMapping.Error != nil {
-					return createdMapping.Error
-				}
-				if createdMapping.RowsAffected == 0 {
-					return errInternalAccountProvisionRace
-				}
-				userId = owner.UserId
-				return nil
 			}
-		}
-		username := internalAccountUsername(validatedKey)
-		displayName := "Cloud Account"
-		if accountRef != "" {
-			username = accountRef
-			displayName = internalAccountDisplayName(workspace)
-		}
-		user := User{
-			Username:    username,
-			Password:    "",
-			DisplayName: displayName,
-			Role:        common.RoleCommonUser,
-			Status:      common.UserStatusEnabled,
-			Group:       InternalAccountGroup,
-			Quota:       0,
-			AffCode:     internalAccountAffCode(validatedKey),
-		}
-		createdUser := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&user)
-		if createdUser.Error != nil {
-			return createdUser.Error
-		}
-		if createdUser.RowsAffected == 0 {
-			return errInternalAccountProvisionRace
-		}
-		record := InternalAccountProvision{ProvisionKey: validatedKey, UserId: user.Id}
-		if workspace != nil {
-			record.WorkspaceKey = &workspace.Key
-			record.WorkspaceKind = &workspace.Kind
-		}
-		if accountRef != "" {
-			record.AccountRef = &accountRef
-		}
-		createdRecord := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
-		if createdRecord.Error != nil {
-			return createdRecord.Error
-		}
-		if createdRecord.RowsAffected == 0 {
-			return errInternalAccountProvisionRace
-		}
-		userId = user.Id
-		return nil
-	})
+			username := internalAccountUsername(validatedKey)
+			displayName := "Cloud Account"
+			if accountRef != "" {
+				username = accountRef
+				displayName = internalAccountDisplayName(workspace)
+			}
+			user := User{
+				Username:    username,
+				Password:    "",
+				DisplayName: displayName,
+				Role:        common.RoleCommonUser,
+				Status:      common.UserStatusEnabled,
+				Group:       InternalAccountGroup,
+				Quota:       0,
+				AffCode:     internalAccountAffCode(validatedKey),
+			}
+			createdUser := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&user)
+			if createdUser.Error != nil {
+				return createdUser.Error
+			}
+			if createdUser.RowsAffected == 0 {
+				return errInternalAccountProvisionRace
+			}
+			record := InternalAccountProvision{ProvisionKey: validatedKey, UserId: user.Id}
+			if workspace != nil {
+				record.WorkspaceKey = &workspace.Key
+				record.WorkspaceKind = &workspace.Kind
+			}
+			if accountRef != "" {
+				record.AccountRef = &accountRef
+			}
+			createdRecord := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
+			if createdRecord.Error != nil {
+				return createdRecord.Error
+			}
+			if createdRecord.RowsAffected == 0 {
+				return errInternalAccountProvisionRace
+			}
+			userId = user.Id
+			return nil
+		})
+	}
+	err := run()
 	if errors.Is(err, errInternalAccountProvisionRace) {
 		var existing InternalAccountProvision
 		query := DB.Where("provision_key = ?", validatedKey).Limit(1).Find(&existing)
@@ -247,6 +250,16 @@ func ProvisionInternalAccount(provisionKey string, workspace *InternalAccountWor
 		if err == nil {
 			userId = existing.UserId
 			conflictErr, err = reconcileInternalAccountWorkspace(DB, existing, workspace)
+		} else if accountRef := workspace.AccountRef(); accountRef != "" && errors.Is(err, errInternalAccountProvisionRace) {
+			// 同一稳定键被另一把 provision_key 抢先开了户：对方已提交，重跑一次会命中 account_ref 只写映射行。
+			conflictErr = nil
+			err = run()
+			if errors.Is(err, errInternalAccountProvisionRace) {
+				// 仍然撞上：稳定键作用户名已被不属于内部开户通道的用户占着（手工建的、软删除后仍占唯一索引的），
+				// 重试也不会好，明确报冲突而不是伪装成可重试的存储故障。
+				return 0, internalAccountError(http.StatusConflict, InternalAccountErrorIdempotencyConflict, false,
+					"username %s is already taken by an account outside the internal account channel", accountRef)
+			}
 		}
 	}
 	if err != nil {
@@ -264,7 +277,19 @@ func reconcileInternalAccountWorkspace(tx *gorm.DB, existing InternalAccountProv
 	if workspace == nil {
 		return nil, nil
 	}
-	if existing.AccountRef != nil && *existing.AccountRef != workspace.AccountRef() {
+	// 稳定键：自己的行带它；映射行（同键后到的 provision_key）取同一用户的属主行。不一致即同 key 被挪到别的席位。
+	ownerRef := existing.AccountRef
+	if ownerRef == nil {
+		var owner InternalAccountProvision
+		lookup := tx.Where("user_id = ? AND account_ref IS NOT NULL", existing.UserId).Limit(1).Find(&owner)
+		if lookup.Error != nil {
+			return nil, lookup.Error
+		}
+		if lookup.RowsAffected > 0 {
+			ownerRef = owner.AccountRef
+		}
+	}
+	if ownerRef != nil && *ownerRef != workspace.AccountRef() {
 		return internalAccountError(http.StatusConflict, InternalAccountErrorIdempotencyConflict, false,
 			"provision_key %s was already provisioned for a different workspace", existing.ProvisionKey), nil
 	}

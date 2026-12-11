@@ -387,3 +387,29 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		assert.Zero(t, flows)
 	})
 }
+
+// 内部开户用户的用户名是唤星稳定键（远超 20 字符）：管理员改其他字段不能因用户名长度被拒，
+// 但把用户名改成新的超长值仍要拒绝。
+func TestAdminCanEditStableKeyUserButCannotRenameToOverlongName(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	longName := "workspace_yvy8rgmasv9qfqwpk297nmm2gm"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", target.Id).Update("username", longName).Error)
+
+	edit := fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Renamed","group":"default"}`, target.Id, longName)
+	response := adminUserRequest(http.MethodPut, "/api/user/", edit, "", identity, common.RoleAdminUser, nil, UpdateUser)
+	var result securityEnrollmentResponse
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	stored, err := model.GetUserById(target.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, "Renamed", stored.DisplayName)
+	assert.Equal(t, longName, stored.Username)
+
+	rename := fmt.Sprintf(`{"id":%d,"username":"workspace_another_overlong_name_x","display_name":"Renamed","group":"default"}`, target.Id)
+	response = adminUserRequest(http.MethodPut, "/api/user/", rename, "", identity, common.RoleAdminUser, nil, UpdateUser)
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.False(t, result.Success, response.Body.String())
+	stored, err = model.GetUserById(target.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, longName, stored.Username)
+}

@@ -602,3 +602,30 @@ func TestConcurrentProvisionInternalAccountSameStableKeyConvergesToOneUser(t *te
 	require.NoError(t, DB.Model(&User{}).Count(&userCount).Error)
 	assert.Equal(t, int64(1), userCount)
 }
+
+// 映射行（同稳定键后到的 provision_key）被挪到别的席位重放：同样 409，不静默返回席位 1 的用户。
+func TestProvisionInternalAccountMappingRowReplayOnOtherSeatConflicts(t *testing.T) {
+	truncateTables(t)
+	seat1 := &InternalAccountWorkspace{Key: "workspace_mapped1", Kind: InternalAccountWorkspaceKindEnterprise, Seat: intPtr(1)}
+	_, err := ProvisionInternalAccount("owner-key", seat1)
+	require.Nil(t, err)
+	_, err = ProvisionInternalAccount("mapping-key", seat1)
+	require.Nil(t, err)
+
+	seat2 := &InternalAccountWorkspace{Key: "workspace_mapped1", Kind: InternalAccountWorkspaceKindEnterprise, Seat: intPtr(2)}
+	_, conflictErr := ProvisionInternalAccount("mapping-key", seat2)
+	require.NotNil(t, conflictErr)
+	assert.Equal(t, http.StatusConflict, conflictErr.HTTPStatus)
+	assert.Equal(t, InternalAccountErrorIdempotencyConflict, conflictErr.Code)
+}
+
+// 稳定键作用户名被非内部通道的用户占着：明确 409 且不可重试，不伪装成存储故障。
+func TestProvisionInternalAccountUsernameTakenOutsideChannelIsNonRetryableConflict(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.Create(&User{Username: "workspace_taken123", Password: "", Role: 1, Status: 1, Group: "default", AffCode: "manualaff1"}).Error)
+
+	_, conflictErr := ProvisionInternalAccount("some-key", &InternalAccountWorkspace{Key: "workspace_taken123", Kind: InternalAccountWorkspaceKindPersonal})
+	require.NotNil(t, conflictErr)
+	assert.Equal(t, http.StatusConflict, conflictErr.HTTPStatus)
+	assert.False(t, conflictErr.Retryable)
+}

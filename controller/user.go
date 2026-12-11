@@ -661,7 +661,9 @@ func UpdateUser(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := common.Validate.StructExcept(&updatedUser, "Password"); err != nil {
+	// 用户名长度上限单独判：内部开户用户的用户名是唤星稳定键（workspace_key 等），天然超过 20 个字符，
+	// 编辑它们的其他字段时只要用户名没改就不能因此被拒。
+	if err := common.Validate.StructExcept(&updatedUser, "Password", "Username"); err != nil {
 		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
@@ -669,6 +671,12 @@ func UpdateUser(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if updatedUser.Username != originUser.Username {
+		if err := common.Validate.Var(updatedUser.Username, "max="+strconv.Itoa(model.UserNameMaxLength)); err != nil {
+			common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
+			return
+		}
 	}
 	if updatedUser.Role != common.RoleGuestUser && updatedUser.Role != originUser.Role {
 		common.ApiErrorT(c, "Invalid parameters")

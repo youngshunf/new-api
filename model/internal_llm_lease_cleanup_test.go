@@ -31,6 +31,9 @@ func TestDeleteExpiredRelayLeasesOnlyRemovesLongExpiredLeaseTokens(t *testing.T)
 	// 用户自建令牌：同样早已过期，但名字没有 lease 前缀，不属于清理范围。
 	userToken := &Token{UserId: 19101, Name: "my-own-key", Key: "userownedkey0000000000000000000000000000000000", Status: 1, ExpiredTime: now.Add(-10 * 24 * time.Hour).Unix(), UnlimitedQuota: true}
 	require.NoError(t, DB.Create(userToken).Error)
+	// 名字冒充 lease 前缀的用户令牌：没有 external_lease_id，不属于清理范围。
+	lookalike := &Token{UserId: 19101, Name: "hasn-lease:lease.fake.g1", Key: "lookalikekey0000000000000000000000000000000000", Status: 1, ExpiredTime: now.Add(-10 * 24 * time.Hour).Unix(), UnlimitedQuota: true}
+	require.NoError(t, DB.Create(lookalike).Error)
 	neverExpires := &Token{UserId: 19101, Name: "hasn-lease:lease.never.g1", Key: "neverexpireskey00000000000000000000000000000000", Status: 1, ExpiredTime: -1, UnlimitedQuota: true}
 	require.NoError(t, DB.Create(neverExpires).Error)
 
@@ -48,5 +51,6 @@ func TestDeleteExpiredRelayLeasesOnlyRemovesLongExpiredLeaseTokens(t *testing.T)
 	assert.False(t, exists(expired.Id))
 	assert.False(t, exists(revoked.Id), "撤销墓碑过了宽限也物理删除")
 	assert.True(t, exists(userToken.Id), "用户自建令牌不动")
+	assert.True(t, exists(lookalike.Id), "名字像 lease 但没有 external_lease_id 的不动")
 	assert.True(t, exists(neverExpires.Id), "永不过期（-1）不动")
 }
