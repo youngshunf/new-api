@@ -331,3 +331,60 @@ func TestConvertGeminiRequestNilRequest(t *testing.T) {
 	_, err := (&Adaptor{}).ConvertGeminiRequest(nil, geminiToClaudeInfo(), nil)
 	require.Error(t, err)
 }
+
+// 官方接口不带缓存标记就不缓存；其他协议转换来的请求带不出任何标记，必须由网关开启自动缓存。
+func TestConvertedRequestsEnableAutoPromptCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "claude-sonnet-4-5"
+	newContext := func() (*gin.Context, *relaycommon.RelayInfo) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		return c, &relaycommon.RelayInfo{
+			OriginModelName: model,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: model},
+		}
+	}
+	convert := map[string]func() (any, error){
+		"chat": func() (any, error) {
+			c, info := newContext()
+			return (&Adaptor{}).ConvertOpenAIRequest(c, info, &dto.GeneralOpenAIRequest{
+				Model:    model,
+				Messages: []dto.Message{{Role: "system", Content: "rules"}, {Role: "user", Content: "hello"}},
+			})
+		},
+		"responses": func() (any, error) {
+			c, info := newContext()
+			return (&Adaptor{}).ConvertOpenAIResponsesRequest(c, info, dto.OpenAIResponsesRequest{
+				Model: model,
+				Input: []byte(`"hello"`),
+			})
+		},
+		"gemini": func() (any, error) {
+			c, info := newContext()
+			return (&Adaptor{}).ConvertGeminiRequest(c, info, &dto.GeminiChatRequest{
+				Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "hello"}}}},
+			})
+		},
+	}
+	for name, run := range convert {
+		t.Run(name, func(t *testing.T) {
+			out, err := run()
+			require.NoError(t, err)
+			converted, ok := out.(*dto.ClaudeRequest)
+			require.True(t, ok)
+			assert.JSONEq(t, `{"type":"ephemeral"}`, string(converted.CacheControl))
+		})
+	}
+
+	t.Run("native claude request keeps client choice", func(t *testing.T) {
+		c, info := newContext()
+		out, err := (&Adaptor{}).ConvertClaudeRequest(c, info, &dto.ClaudeRequest{
+			Model:    model,
+			Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+		})
+		require.NoError(t, err)
+		native, ok := out.(*dto.ClaudeRequest)
+		require.True(t, ok)
+		assert.Empty(t, native.CacheControl)
+	})
+}

@@ -26,11 +26,24 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
+	return convertToClaude(c, info, request)
+}
+
+// convertToClaude 把其他协议的请求转换为 Messages 请求并开启自动提示缓存。
+// 转换不会带出任何缓存标记（客户端放在内容块、工具上的也会丢掉），而官方接口不带标记就不缓存，
+// 多轮对话每一轮都按全价计输入。原生 Claude 请求不走这里，缓存位置由客户端自己决定。
+// 某个上游不接受该字段时，在渠道参数覆盖里删掉 cache_control。
+func convertToClaude(c *gin.Context, info *relaycommon.RelayInfo, request any) (*dto.ClaudeRequest, error) {
 	result, err := service.ConvertRequest(c, info, types.RelayFormatClaude, request)
 	if err != nil {
 		return nil, err
 	}
-	return result.Value, nil
+	claudeRequest, ok := result.Value.(*dto.ClaudeRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
+	}
+	claudeRequest.CacheControl = []byte(`{"type":"ephemeral"}`)
+	return claudeRequest, nil
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
@@ -129,11 +142,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	result, err := service.ConvertRequest(c, info, types.RelayFormatClaude, request)
-	if err != nil {
-		return nil, err
-	}
-	return result.Value, nil
+	return convertToClaude(c, info, request)
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {
@@ -146,15 +155,7 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	result, err := service.ConvertRequest(c, info, types.RelayFormatClaude, &request)
-	if err != nil {
-		return nil, err
-	}
-	claudeRequest, ok := result.Value.(*dto.ClaudeRequest)
-	if !ok {
-		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
-	}
-	return claudeRequest, nil
+	return convertToClaude(c, info, &request)
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
