@@ -198,6 +198,44 @@ func TestSoraSubmitAgnesVideoDialect(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "agnes video does not support size 1234x567")
 	})
+	// agnes-video-2.5 文档 size 档位含 1080P（像素串被拒）；1080P 像素尺寸改写为 size=1080P 加画幅，
+	// 首帧模式画幅跟随首帧图只发档位。flash 文档只收 720P，建单前拒绝，不让上游 400。
+	t.Run("agnes 1080P pixel size becomes 1080P tier with aspect ratio", func(t *testing.T) {
+		descriptor, err := submit(t, map[string]any{
+			"upstreamModel": "agnes-video-2.5",
+			"requestBody":   map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "seconds": "4", "size": "1920x1080"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "mode": "text", "seconds": "4", "size": "1080P", "aspect_ratio": "16:9"}, body(t, descriptor))
+		descriptor, err = submit(t, map[string]any{
+			"upstreamModel": "agnes-video-2.5",
+			"requestBody":   map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "seconds": "4", "size": "1080x1920", "image": "https://s3.example.com/frame.png"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "mode": "keyframe", "seconds": "4", "size": "1080P", "first_frame": "https://s3.example.com/frame.png"}, body(t, descriptor))
+	})
+	t.Run("agnes flash rejects 1080P before dispatch", func(t *testing.T) {
+		_, err := submit(t, map[string]any{
+			"upstreamModel": "agnes-video-2.5-flash",
+			"requestBody":   map[string]any{"model": "agnes-video-2.5-flash", "prompt": "海浪", "size": "1080x1920"},
+		})
+		require.ErrorContains(t, err, "agnes-video-2.5-flash only supports 720P, not size 1080x1920")
+	})
+	t.Run("1080P pixel sizes are declared usage facts", func(t *testing.T) {
+		for _, size := range []string{"1920x1080", "1080x1920"} {
+			value, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+				"upstreamModel": "agnes-video-2.5",
+				"requestBody":   map[string]any{"model": "agnes-video-2.5", "prompt": "海浪", "seconds": 4, "size": size},
+			})
+			require.NoError(t, err)
+			encoded, err := common.Marshal(value)
+			require.NoError(t, err)
+			var facts map[string]any
+			require.NoError(t, common.Unmarshal(encoded, &facts))
+			assert.Equal(t, size, facts["size"])
+			assert.Contains(t, plugin.Meta.UsageSchema["size"].Enum, size)
+		}
+	})
 	t.Run("agnes first frame URL from multipart text field becomes keyframe", func(t *testing.T) {
 		descriptor, err := submit(t, map[string]any{
 			"upstreamModel": "agnes-video-2.5-flash",

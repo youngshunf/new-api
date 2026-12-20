@@ -7,7 +7,7 @@ export const meta = {
     en: "OpenAI Sora video generation (text-to-video, image-to-video, and remix)",
     zh: "OpenAI Sora 视频生成（文生视频、图生视频、remix）",
   },
-  version: "1.1.9",
+  version: "1.1.10",
   channelTypes: [55, 1], // OpenAI-type channels natively serve sora with the same wire format
   author: { name: "QuantumNous" },
   models: ["sora-2", "sora-2-pro"],
@@ -21,12 +21,15 @@ export const meta = {
       unit: "second",
       description: { en: "Video generation unit price", zh: "视频生成单价" },
     },
-    // Requested output video dimensions. agnes also accepts the square sizes (rewritten to a 1:1 aspect ratio).
+    // Requested output video dimensions. agnes also accepts the square sizes (rewritten to a 1:1 aspect ratio)
+    // and, on agnes-video-2.5 only, the 1080P sizes (rewritten to the 1080P tier).
     size: {
-      enum: ["720x1280", "1280x720", "1792x1024", "1024x1792", "1024x1024", "960x960"],
+      enum: ["720x1280", "1280x720", "1792x1024", "1024x1792", "1024x1024", "960x960", "1080x1920", "1920x1080"],
       enumLabels: {
         "720x1280": { en: "720x1280", zh: "720x1280" },
         "1280x720": { en: "1280x720", zh: "1280x720" },
+        "1080x1920": { en: "1080x1920", zh: "1080x1920" },
+        "1920x1080": { en: "1920x1080", zh: "1920x1080" },
         "1792x1024": { en: "1792x1024", zh: "1792x1024" },
         "1024x1792": { en: "1024x1792", zh: "1024x1792" },
         "1024x1024": { en: "1024x1024", zh: "1024x1024" },
@@ -100,7 +103,13 @@ const AGNES_ASPECT_BY_SIZE = {
   "1024x1792": "9:16",
   "1024x1024": "1:1",
   "960x960": "1:1",
+  "1920x1080": "16:9",
+  "1080x1920": "9:16",
 };
+// 1080P 像素尺寸要发 `size: "1080P"` 档位（agnes-video-2.5 文档：720P/1080P/1K/2K，像素串被拒）；其余像素尺寸不发档位，沿用上游缺省。
+// agnes-video-2.5-flash 文档只收 720P（其它值 400 `size must be 720P`），1080P 在建单前拒绝。
+const AGNES_TIER_BY_SIZE = { "1920x1080": "1080P", "1080x1920": "1080P" };
+const AGNES_720P_ONLY_PREFIX = "agnes-video-2.5-flash";
 
 // agnes 参考模式（文档 reference）：参考图最多 8 张、参考音频最多 3 段；素材只收公网可读地址。
 // 音频合计时长（2–12 秒）适配器看不到，交上游判；这里不截断、不转码，超出个数在建单前拒绝。
@@ -143,7 +152,7 @@ function agnesReferenceValues(values) {
   if (audios.length) values.audios = audios;
 }
 
-function agnesValues(values, hasFiles) {
+function agnesValues(values, hasFiles, model) {
   if (hasFiles) throw new Error("agnes video takes image URLs, not uploaded files");
   // agnes 没有声音开关（成片恒带音轨），上游拒收 generate_audio；各模式统一不上送。
   delete values.generate_audio;
@@ -170,9 +179,14 @@ function agnesValues(values, hasFiles) {
   if (size && /^\d+x\d+$/.test(size)) {
     const aspect = AGNES_ASPECT_BY_SIZE[size];
     if (!aspect) throw new Error("agnes video does not support size " + size);
+    const tier = AGNES_TIER_BY_SIZE[size];
+    if (tier && String(model || "").toLowerCase().startsWith(AGNES_720P_ONLY_PREFIX)) {
+      throw new Error("agnes-video-2.5-flash only supports 720P, not size " + size);
+    }
     // keyframe 模式画幅跟随首帧图，上游拒收 aspect_ratio。
     if (values.aspect_ratio === undefined && values.mode !== "keyframe") values.aspect_ratio = aspect;
-    delete values.size;
+    if (tier) values.size = tier;
+    else delete values.size;
   }
   return values;
 }
@@ -194,7 +208,7 @@ export function buildSubmitRequest(ctx) {
   }
   if (isAgnesVideo(ctx, ctx.upstreamModel)) {
     headers["Content-Type"] = "application/json";
-    return { url: ctx.baseUrl + "/v1/videos", method: "POST", headers, body: agnesValues(requestValues(req, ctx.upstreamModel), (ctx.files || []).length > 0) };
+    return { url: ctx.baseUrl + "/v1/videos", method: "POST", headers, body: agnesValues(requestValues(req, ctx.upstreamModel), (ctx.files || []).length > 0, ctx.upstreamModel) };
   }
   if ((ctx.files || []).length) {
     const parts = [];
@@ -232,7 +246,7 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const seconds = Number((body || {}).seconds || (body || {}).duration || 0);
   if (Number.isFinite(seconds) && seconds > 0) facts.seconds = Math.min(seconds, 3600);
   const size = trimmed((body || {}).size);
-  if (["720x1280", "1280x720", "1792x1024", "1024x1792", "1024x1024", "960x960"].includes(size)) facts.size = size;
+  if (meta.usageSchema.size.enum.includes(size)) facts.size = size;
   return facts;
 }
 
