@@ -125,6 +125,7 @@ export interface ChannelSettings {
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
   request_budget?: { period: 'day' | 'month'; limit: number }
+  no_charge_empty_failure?: boolean
 }
 
 export interface ChannelOtherSettings {

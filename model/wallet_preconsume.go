@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 
-	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
 )
 
@@ -73,15 +72,14 @@ func shiftWalletQuotaTx(tx *gorm.DB, userId int, delta int64) error {
 
 // syncWalletQuotaCache 让缓存跟上刚提交的余额变化。
 // 用增量而非整值，避免与并发写互相覆盖。
+// 同步写入：结算后的低余额提醒读的就是这份缓存，异步会读到扣减前的余额。
 func syncWalletQuotaCache(userId int, delta int64) {
 	if delta == 0 {
 		return
 	}
-	gopool.Go(func() {
-		if err := cacheIncrUserQuota(userId, delta); err != nil {
-			common.SysLog("failed to sync wallet quota cache: " + err.Error())
-		}
-	})
+	if err := cacheIncrUserQuota(userId, delta); err != nil {
+		common.SysLog("failed to sync wallet quota cache: " + err.Error())
+	}
 }
 
 // PreConsumeUserWallet 从永久钱包幂等预扣 amount。

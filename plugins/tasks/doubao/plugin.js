@@ -358,7 +358,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.9.0",
+  version: "1.10.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -535,7 +535,7 @@ function videoFieldsToMetadata(req, profile, modelName) {
   const requestBody = Object.assign({}, req);
   const given = objectValue(req.metadata, "metadata");
   const metadata = Object.assign({}, given);
-  const frameFields = ["input_reference", "image"].filter((key) => req[key] !== undefined && req[key] !== "");
+  const frameFields = ["input_reference", "image"].filter((key) => req[key] != null && req[key] !== "");
   const hasSize = req.size !== undefined && req.size !== "";
   if (!frameFields.length && !hasSize && req.generate_audio === undefined) return requestBody;
 
@@ -1004,6 +1004,12 @@ export function buildSubmitRequest(ctx) {
   for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
   const metadataContent = Array.isArray(body.content) ? body.content : [];
   body.content = imageContent.concat(metadataContent).filter((item) => item && item.type !== "text");
+  // Explicit media and draft tasks take precedence over a single frame URL.
+  const reference = req.input_reference ?? req.image;
+  if (!body.content.length && reference != null) {
+    if (typeof reference !== "string" || !reference.trim()) throw new Error("input_reference or image must be a non-empty string");
+    body.content.push({ type: "image_url", image_url: { url: reference.trim() }, role: "first_frame" });
+  }
   const hasReference = body.content.length > 0;
   if (trimmed(req.prompt) || !hasReference) body.content.push({ type: "text", text: req.prompt || "" });
   if (Array.isArray(body.content)) body.content = rewriteDraftTaskContent(body.content, ctx.originTasks);
@@ -1421,12 +1427,15 @@ protocols.openai_video = {
       delete requestBody.vendorBody;
       // buildSubmitRequest reads seconds; duration is accepted as its alias.
       if (seconds !== undefined) requestBody.seconds = seconds;
-      return {
+      const intent = {
         kind: "submit",
         model: ctx.model,
         action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
         requestBody: videoFieldsToMetadata(requestBody, videoProfile(ctx), trimmed(ctx.upstreamModel || ctx.model)),
       };
+      const originTaskIds = draftTaskIds((req.metadata || {}).content);
+      if (originTaskIds.length) intent.originTaskIds = originTaskIds;
+      return intent;
     }
     const first = function (name) {
       const values = (ctx.body.fields || {})[name] || [];
@@ -1461,12 +1470,15 @@ protocols.openai_video = {
       if (req.generate_audio !== "true" && req.generate_audio !== "false") throw new Error("generate_audio must be true or false");
       req.generate_audio = req.generate_audio === "true";
     }
-    return {
+    const intent = {
       kind: "submit",
       model: ctx.model,
       action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
       requestBody: videoFieldsToMetadata(Object.assign({}, req, { model: ctx.model }), videoProfile(ctx), trimmed(ctx.upstreamModel || ctx.model)),
     };
+    const originTaskIds = draftTaskIds((req.metadata || {}).content);
+    if (originTaskIds.length) intent.originTaskIds = originTaskIds;
+    return intent;
   },
   render: function (ctx, task) {
     return legacyRenderers.openai_video(task);

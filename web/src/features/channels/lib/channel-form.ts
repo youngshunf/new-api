@@ -295,6 +295,7 @@ export const channelFormSchema = z
     tls_insecure_skip_verify: z.boolean().optional(),
     request_budget_period: z.enum(REQUEST_BUDGET_PERIODS).optional(),
     request_budget_limit: z.number().optional(),
+    no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -518,6 +519,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   tls_insecure_skip_verify: false,
   request_budget_period: 'none',
   request_budget_limit: undefined,
+  no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
@@ -571,6 +573,7 @@ export function transformChannelToFormDefaults(
     http2_connection_shards: 1,
     tls_insecure_skip_verify: false,
     ...readRequestBudget(undefined),
+    no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
@@ -599,6 +602,7 @@ export function transformChannelToFormDefaults(
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
         ...readRequestBudget(parsed.request_budget),
+        no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -792,6 +796,9 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       period: formData.request_budget_period,
       limit: formData.request_budget_limit,
     }
+  }
+  if (formData.no_charge_empty_failure === true) {
+    settingObj.no_charge_empty_failure = true
   }
 
   return JSON.stringify(settingObj)

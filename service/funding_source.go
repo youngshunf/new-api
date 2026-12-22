@@ -134,11 +134,15 @@ func (f *CreditFunding) chargeMore(amount int64) error {
 			// 避免创建一条来源不明的补扣记录。
 			walletDelta = amount
 			subscriptionDelta = 0
-		} else if err := model.AdjustSubscriptionPreConsume(f.requestId, subscriptionDelta); err != nil {
-			return err
 		} else {
-			f.subscriptionPart += subscriptionDelta
+			// 剩余额度取自预扣时的快照，并发请求可能已经用掉；没扣到的部分转钱包。
+			applied, err := model.AdjustSubscriptionPreConsume(f.requestId, subscriptionDelta)
+			if err != nil {
+				return err
+			}
+			f.subscriptionPart += applied
 			f.amountUsedAfter += subscriptionDelta
+			walletDelta = amount - applied
 		}
 	}
 	if walletDelta > 0 {
@@ -171,7 +175,7 @@ func (f *CreditFunding) giveBack(amount int64) error {
 		f.walletPart -= walletDelta
 	}
 	if subscriptionDelta > 0 {
-		if err := model.AdjustSubscriptionPreConsume(f.requestId, -subscriptionDelta); err != nil {
+		if _, err := model.AdjustSubscriptionPreConsume(f.requestId, -subscriptionDelta); err != nil {
 			return err
 		}
 		f.subscriptionPart -= subscriptionDelta

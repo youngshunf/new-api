@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -1648,17 +1649,71 @@ func postConsumeSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta i
 	}
 }
 
+// settleSubscriptionDeltaTx 在调用方事务内应用结算差额，返回实际生效量。
+// 与 postConsumeSubscriptionDeltaTx 不同，正向差额超出剩余额度时不拒绝，而是扣满到
+// AmountTotal：上游已经产生消耗，整笔拒绝会让未用尽的订阅一直放行小额预扣。
+// 已关闭的订阅沿用我方口径，按真值记账。
+func settleSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta int64) (int64, error) {
+	if userSubscriptionId <= 0 {
+		return 0, errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return 0, nil
+	}
+	var sub UserSubscription
+	if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
+		return 0, err
+	}
+	charge := delta
+	if charge > 0 {
+		limit := int64(math.MaxInt64)
+		if sub.AmountTotal > 0 && sub.Status == SubscriptionStatusActive {
+			limit = sub.AmountTotal
+		}
+		charge = min(charge, max(limit-max(sub.AmountUsed, 0), 0))
+	}
+	newUsed := max(sub.AmountUsed+charge, 0)
+	applied := newUsed - sub.AmountUsed
+	if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
+		common.SysLog(fmt.Sprintf("subscription %d settled past its closed cycle: used=%d total=%d status=%s",
+			sub.Id, newUsed, sub.AmountTotal, sub.Status))
+	}
+	sub.AmountUsed = newUsed
+	return applied, tx.Save(&sub).Error
+}
+
+// SettleUserSubscriptionDelta applies a post-request settlement delta and
+// returns the amount actually applied to AmountUsed. Unlike
+// PostConsumeUserSubscriptionDelta, which refuses overruns during reservation,
+// a positive delta that exceeds the remaining allowance fills the subscription
+// to AmountTotal and logs the uncovered part so subsequent requests do not keep
+// passing small pre-consumes on an unexhausted plan.
+func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		applied, err = settleSubscriptionDeltaTx(tx, userSubscriptionId, delta)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if delta > 0 && applied < delta {
+		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", userSubscriptionId, delta-applied))
+	}
+	return applied, nil
+}
+
 // AdjustSubscriptionPreConsume 调整本次请求在订阅池上的预扣量（正数补扣、负数退还），
 // 并同步幂等账本，使后续 Refund 退还的一定是当前实际预扣量，
 // 而不需要调用方额外记账「补充预扣」再单独回滚。
-func AdjustSubscriptionPreConsume(requestId string, delta int64) error {
+// 补扣以订阅此刻的真实剩余为上限；返回实际生效量，盖不住的部分由调用方转钱包。
+func AdjustSubscriptionPreConsume(requestId string, delta int64) (applied int64, err error) {
 	if strings.TrimSpace(requestId) == "" {
-		return errors.New("requestId is empty")
+		return 0, errors.New("requestId is empty")
 	}
 	if delta == 0 {
-		return nil
+		return 0, nil
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	err = DB.Transaction(func(tx *gorm.DB) error {
 		var record SubscriptionPreConsumeRecord
 		if err := lockForUpdate(tx).Where("request_id = ?", requestId).First(&record).Error; err != nil {
 			return err
@@ -1666,13 +1721,15 @@ func AdjustSubscriptionPreConsume(requestId string, delta int64) error {
 		if record.Status == subscriptionPreConsumeStatusRefunded {
 			return errors.New("subscription pre-consume already refunded")
 		}
-		if err := postConsumeSubscriptionDeltaTx(tx, record.UserSubscriptionId, delta); err != nil {
+		var err error
+		if applied, err = settleSubscriptionDeltaTx(tx, record.UserSubscriptionId, delta); err != nil {
 			return err
 		}
-		record.PreConsumed += delta
-		if record.PreConsumed < 0 {
-			record.PreConsumed = 0
-		}
+		record.PreConsumed = max(record.PreConsumed+applied, 0)
 		return tx.Save(&record).Error
 	})
+	if err != nil {
+		return 0, err
+	}
+	return applied, nil
 }

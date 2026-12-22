@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,60 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
+
+// structuredTaskUpstreamError projects only fields the native presenter may
+// see. Free-form upstream text must never enter a TaskError or its logs.
+func structuredTaskUpstreamError(resp *http.Response) *dto.TaskUpstreamError {
+	if resp == nil {
+		return nil
+	}
+	upstream := &dto.TaskUpstreamError{Status: resp.StatusCode}
+	if values := resp.Header.Values("Retry-After"); len(values) == 1 {
+		value := strings.Trim(values[0], " \t")
+		if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+			upstream.RetryAfter = strconv.FormatUint(seconds, 10)
+		} else if date, err := http.ParseTime(value); err == nil {
+			upstream.RetryAfter = date.UTC().Format(http.TimeFormat)
+		}
+	}
+	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity {
+		return upstream
+	}
+	if resp.Body == nil {
+		return upstream
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, jsplugin.MaxRejectedBodyBytes+1))
+	if err != nil || len(body) > jsplugin.MaxRejectedBodyBytes {
+		return upstream
+	}
+	var fields map[string]json.RawMessage
+	if common.Unmarshal(body, &fields) != nil {
+		return upstream
+	}
+	raw, present := fields["code"]
+	if !present {
+		var nested map[string]json.RawMessage
+		if common.Unmarshal(fields["error"], &nested) != nil {
+			return upstream
+		}
+		raw = nested["code"]
+	}
+	// An arbitrary identifier can itself be a credential. Only accept
+	// signed 32-bit integers and a fixed vocabulary of public error names.
+	if code, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 32); err == nil {
+		upstream.Code = int32(code)
+	} else {
+		var name string
+		if common.Unmarshal(raw, &name) == nil {
+			switch name {
+			case "invalid_request_error", "invalid_parameter", "invalid_value", "content_policy_violation":
+				upstream.Code = name
+			}
+		}
+	}
+	return upstream
+}
 
 type TaskSubmitResult struct {
 	UpstreamTaskID string
@@ -391,10 +446,25 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		responseBody, _ := io.ReadAll(resp.Body)
-		taskErr := service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 		// 上游欠费与 LLM 中继共用一处识别，不能让它冒充请求参数错误。
+		// 先于结构化错误分支判断，否则声明了 upstreamError 的路由会漏掉换渠道。
 		resp.Body = io.NopCloser(bytes.NewReader(responseBody))
-		if service.RelayErrorHandler(c.Request.Context(), resp, false).GetErrorCode() == service.ErrorCodeUpstreamAccountUnavailable {
+		accountUnavailable := service.RelayErrorHandler(c.Request.Context(), resp, false).GetErrorCode() == service.ErrorCodeUpstreamAccountUnavailable
+		pinned, _ := common.GetContextKeyType[jsplugin.PinnedRoute](c, jsplugin.ContextKeyPinnedRoute)
+		if pinned.Route.Type == jsplugin.RouteTypeSubmit && pinned.Route.UpstreamError == jsplugin.RouteUpstreamErrorStructured {
+			resp.Body = io.NopCloser(bytes.NewReader(responseBody))
+			taskErr := &dto.TaskError{
+				Code: "fail_to_fetch_task", StatusCode: resp.StatusCode,
+				Error:    fmt.Errorf("task submission returned HTTP %d", resp.StatusCode),
+				Upstream: structuredTaskUpstreamError(resp),
+			}
+			if accountUnavailable {
+				taskErr.Code = string(service.ErrorCodeUpstreamAccountUnavailable)
+			}
+			return nil, taskErr
+		}
+		taskErr := service.TaskErrorWrapper(errors.New(string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		if accountUnavailable {
 			taskErr.Code = string(service.ErrorCodeUpstreamAccountUnavailable)
 		}
 		return nil, taskErr
@@ -711,7 +781,7 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Quota:      task.Quota,
 		Action:     constant.NormalizeTaskAction(task.Action),
 		Status:     string(task.Status),
-		FailReason: task.FailReason,
+		FailReason: task.PublicFailReason(),
 		ResultURL:  task.GetResultURL(),
 		SubmitTime: task.SubmitTime,
 		StartTime:  task.StartTime,
@@ -719,6 +789,6 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Progress:   task.Progress,
 		Properties: task.Properties,
 		Username:   task.Username,
-		Data:       task.Data,
+		Data:       task.PublicData(),
 	}
 }
