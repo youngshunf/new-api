@@ -450,7 +450,7 @@ func TestPrepareTieredBillingForSelectedGroupPaidToFreeKeepsFreeModelFalse(t *te
 // doc94：切换到更贵分组时的追加预扣不足，必须以付费墙错误终止请求。
 //
 // 上游同名用例断言「钱包无条件全额扣减、差额记为欠费（余额转负）」；本 fork 的
-// 积分权威模型（model/wallet_preconsume.go 的 shiftWalletQuotaTx）明确禁止透支，
+// 预扣发生在请求发出之前，不许透支（只有请求完成后的结算可以扣成负数），
 // 所以这里改为断言 doc94 的对外契约：HTTP 403 + insufficient_user_quota，
 // 且余额不得变成负数、预扣不得推进。
 func TestPrepareTieredBillingForSelectedGroupTopUpInsufficientCreditsReturnsPaywall(t *testing.T) {

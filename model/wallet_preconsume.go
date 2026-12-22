@@ -48,11 +48,14 @@ func (r *WalletPreConsumeRecord) BeforeUpdate(tx *gorm.DB) error {
 	return nil
 }
 
-// shiftWalletQuotaTx 以行锁原子调整钱包余额，余额永不为负、加法永不回绕。
+// shiftWalletQuotaTx 以行锁原子调整钱包余额，加法永不回绕。
+// 扣减默认不得把余额扣成负数；allowOverdraft 只给请求完成后的结算用：上游消耗已经发生，
+// 拒绝只会让这笔差额收不回来，因此记成欠额，由后续充值先抵。
+// 增加余额（退还）从不因余额为负而拒绝，否则欠额用户的退款永远到不了账。
 // users.quota 是 64 位列，int32 不是这里的上限（2026-08-17 实测主账号曾合法
 // 持有 2,500,915,158 quota；当时误用 common.MaxQuota 作上限，把该账号一切
 // 钱包扣费判成溢出，全部 500）。
-func shiftWalletQuotaTx(tx *gorm.DB, userId int, delta int64) error {
+func shiftWalletQuotaTx(tx *gorm.DB, userId int, delta int64, allowOverdraft bool) error {
 	if delta == 0 {
 		return nil
 	}
@@ -61,7 +64,7 @@ func shiftWalletQuotaTx(tx *gorm.DB, userId int, delta int64) error {
 		return err
 	}
 	target, overflow := common.WalletQuotaTarget(int64(user.Quota), delta)
-	if !overflow && target < 0 {
+	if !overflow && delta < 0 && target < 0 && !allowOverdraft {
 		return fmt.Errorf("%w: have %d, need %d", ErrWalletQuotaInsufficient, user.Quota, -delta)
 	}
 	if overflow {
@@ -108,7 +111,7 @@ func PreConsumeUserWallet(requestId string, userId int, amount int64) (int64, er
 			applied = existing.PreConsumed
 			return nil
 		}
-		if err := shiftWalletQuotaTx(tx, userId, -amount); err != nil {
+		if err := shiftWalletQuotaTx(tx, userId, -amount, false); err != nil {
 			return err
 		}
 		record := &WalletPreConsumeRecord{
@@ -149,7 +152,7 @@ func AdjustWalletPreConsume(requestId string, userId int, delta int64) error {
 		if record.Status == walletPreConsumeStatusRefunded {
 			return errors.New("wallet pre-consume already refunded")
 		}
-		if err := shiftWalletQuotaTx(tx, userId, -delta); err != nil {
+		if err := shiftWalletQuotaTx(tx, userId, -delta, false); err != nil {
 			return err
 		}
 		record.PreConsumed += delta
@@ -162,6 +165,53 @@ func AdjustWalletPreConsume(requestId string, userId int, delta int64) error {
 		return err
 	}
 	syncWalletQuotaCache(userId, -delta)
+	return nil
+}
+
+// SettleWalletPreConsume 在请求完成后按差额补扣钱包，余额不足时扣成负数。
+// 账本同步记下实际扣减量，因此之后的退还（如异步任务失败）仍能全额退回。
+func SettleWalletPreConsume(requestId string, userId int, amount int64) error {
+	if strings.TrimSpace(requestId) == "" {
+		return errors.New("requestId is empty")
+	}
+	if userId <= 0 {
+		return errors.New("invalid userId")
+	}
+	if amount <= 0 {
+		return nil
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 先锁用户行再看账本，且账本行不存在时不加锁读：MySQL 对缺失行加锁会锁住间隙，
+		// 使互不相干的并发结算死锁，差额照样收不回来。
+		if err := shiftWalletQuotaTx(tx, userId, -amount, true); err != nil {
+			return err
+		}
+		var record WalletPreConsumeRecord
+		query := tx.Where("request_id = ?", requestId).Limit(1).Find(&record)
+		if query.Error != nil {
+			return query.Error
+		}
+		if query.RowsAffected == 0 {
+			return tx.Create(&WalletPreConsumeRecord{
+				RequestId:   requestId,
+				UserId:      userId,
+				PreConsumed: amount,
+				Status:      walletPreConsumeStatusConsumed,
+			}).Error
+		}
+		if err := lockForUpdate(tx).Where("id = ?", record.Id).First(&record).Error; err != nil {
+			return err
+		}
+		if record.Status == walletPreConsumeStatusRefunded {
+			return errors.New("wallet pre-consume already refunded")
+		}
+		record.PreConsumed += amount
+		return tx.Save(&record).Error
+	})
+	if err != nil {
+		return err
+	}
+	syncWalletQuotaCache(userId, -amount)
 	return nil
 }
 
@@ -185,7 +235,7 @@ func RefundWalletPreConsume(requestId string) error {
 			return nil
 		}
 		if record.PreConsumed > 0 {
-			if err := shiftWalletQuotaTx(tx, record.UserId, record.PreConsumed); err != nil {
+			if err := shiftWalletQuotaTx(tx, record.UserId, record.PreConsumed, false); err != nil {
 				return err
 			}
 			refunded = record.PreConsumed

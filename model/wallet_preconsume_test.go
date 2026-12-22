@@ -29,7 +29,7 @@ func TestShiftWalletQuotaInt64WrapIsRejected(t *testing.T) {
 	seedCreditUser(t, 7102, math.MaxInt64-100)
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		return shiftWalletQuotaTx(tx, 7102, 500000)
+		return shiftWalletQuotaTx(tx, 7102, 500000, false)
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "overflow")

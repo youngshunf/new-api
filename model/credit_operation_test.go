@@ -411,3 +411,32 @@ func TestCreditAccountSnapshotProjectsAcrossMissedCycles(t *testing.T) {
 	assert.LessOrEqual(t, cycleStart.Unix(), now, "本期起点必须在此刻之前")
 	assert.Equal(t, CycleSecondsFixed, nextReset.Unix()-cycleStart.Unix(), "本期恰好一个周期长")
 }
+
+// 结算可能把钱包扣成负数。充值必须到账并先抵欠额；欠额不得抵掉订阅的可用额度；回收仍然拒绝。
+func TestOverdrawnWalletAcceptsGrantsAndKeepsSubscriptionUsable(t *testing.T) {
+	truncateTables(t)
+	seedCreditUser(t, 7050, -1000000) // 欠 2 积分
+	seedActiveContract(t, 7050, "ext-overdrawn", 1500000, 0)
+
+	account, err := BuildCreditAccount(7050)
+	require.Nil(t, err)
+	assert.Equal(t, "-2", account.Wallet.RemainingCredits)
+	assert.Equal(t, "3", account.TotalAvailableCredits)
+
+	reserved, reserveErr := PreConsumeCombined("req-overdrawn", 7050, 1500000, bothPools())
+	require.NoError(t, reserveErr)
+	assert.Equal(t, int64(1500000), reserved.SubscriptionPart)
+	assert.Zero(t, reserved.WalletPart)
+
+	granted, err := ExecuteCreditOperation("evt-overdrawn-grant", walletGrantRequest(7050, "1"))
+	require.Nil(t, err)
+	assert.Equal(t, CreditOperationStatusSucceeded, granted.Operation.Status)
+	assert.Equal(t, -500000, walletQuotaOf(t, 7050))
+
+	revoked, err := ExecuteCreditOperation("evt-overdrawn-revoke", &dto.CreditOperationRequest{
+		OperationType: CreditOperationWalletRevoke, NewApiUserId: 7050, CreditAmount: "1",
+	})
+	require.Nil(t, err)
+	assert.Equal(t, CreditFailureWalletInsufficient, revoked.Operation.FailureCode)
+	assert.Equal(t, -500000, walletQuotaOf(t, 7050))
+}

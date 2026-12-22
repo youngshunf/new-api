@@ -1,8 +1,10 @@
 package service
 
 import (
+	"errors"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 )
 
@@ -105,13 +107,16 @@ func (f *CreditFunding) Settle(delta int) error {
 		return nil
 	}
 	if delta > 0 {
-		return f.chargeMore(int64(delta))
+		return f.chargeMore(int64(delta), true)
 	}
 	return f.giveBack(int64(-delta))
 }
 
 // chargeMore 追加扣减：先订阅池（若仍有剩余），再钱包。
-func (f *CreditFunding) chargeMore(amount int64) error {
+//
+// settling 区分两种时机：请求发出前的追加预扣必须有足额余额，不足即拒绝；请求完成后的
+// 结算不能拒绝，钱包不足时扣成负数。偏好不许动钱包时，预扣拒绝，结算只扣满订阅并记日志。
+func (f *CreditFunding) chargeMore(amount int64, settling bool) error {
 	remainingSubscription := int64(0)
 	if f.subscriptionId > 0 && f.amountTotal > 0 && f.amountTotal > f.amountUsedAfter {
 		remainingSubscription = f.amountTotal - f.amountUsedAfter
@@ -145,17 +150,71 @@ func (f *CreditFunding) chargeMore(amount int64) error {
 			walletDelta = amount - applied
 		}
 	}
-	if walletDelta > 0 {
-		if f.walletPart == 0 {
-			if _, err := model.PreConsumeUserWallet(f.requestId, f.userId, walletDelta); err != nil {
+	if walletDelta <= 0 {
+		return nil
+	}
+	if settling {
+		if f.subscriptionPart == 0 && f.options.AllowSubscription {
+			// 预扣时没动过订阅（如预估为 0、先用钱包）：订阅还有额度就不该让钱包欠账。
+			if f.options.PreferWallet {
+				err := f.reserveWallet(walletDelta)
+				if err == nil {
+					f.walletPart += walletDelta
+					return nil
+				}
+				if !errors.Is(err, model.ErrWalletQuotaInsufficient) {
+					return err
+				}
+			}
+			charged, err := model.ChargeSubscriptionAtSettlement(f.requestId, f.userId, walletDelta)
+			if err != nil {
 				return err
 			}
-		} else if err := model.AdjustWalletPreConsume(f.requestId, f.userId, walletDelta); err != nil {
+			if charged.SubscriptionPart > 0 {
+				charged.WalletPart = f.walletPart
+				f.applyAllocation(charged)
+				walletDelta -= charged.SubscriptionPart
+			}
+			if walletDelta == 0 {
+				return nil
+			}
+		}
+		if !f.options.AllowWallet {
+			common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", f.subscriptionId, walletDelta))
+			return nil
+		}
+		if err := model.SettleWalletPreConsume(f.requestId, f.userId, walletDelta); err != nil {
 			return err
 		}
 		f.walletPart += walletDelta
+		return nil
 	}
+	if err := f.reserveWallet(walletDelta); err != nil {
+		// 追加预扣要么整笔成功要么不动：退回刚扣的订阅部分，否则后续结算会多扣。
+		if charged := amount - walletDelta; charged > 0 {
+			if _, rollbackErr := model.AdjustSubscriptionPreConsume(f.requestId, -charged); rollbackErr != nil {
+				logFundingError("error rolling back subscription reserve", rollbackErr)
+				return err
+			}
+			f.subscriptionPart -= charged
+			f.amountUsedAfter -= charged
+		}
+		return err
+	}
+	f.walletPart += walletDelta
 	return nil
+}
+
+// reserveWallet 在请求发出前从钱包追加预扣，余额不足或偏好不许动钱包即拒绝。
+func (f *CreditFunding) reserveWallet(amount int64) error {
+	if !f.options.AllowWallet {
+		return model.ErrWalletQuotaInsufficient
+	}
+	if f.walletPart == 0 {
+		_, err := model.PreConsumeUserWallet(f.requestId, f.userId, amount)
+		return err
+	}
+	return model.AdjustWalletPreConsume(f.requestId, f.userId, amount)
 }
 
 // giveBack 退还差额：先钱包，再订阅池（与分配顺序相反）。
@@ -192,7 +251,7 @@ func (f *CreditFunding) Reserve(delta int) error {
 		// 尚未预扣（信任额度旁路）：这一步就是首次预扣。
 		return f.PreConsume(delta)
 	}
-	return f.chargeMore(int64(delta))
+	return f.chargeMore(int64(delta), false)
 }
 
 func (f *CreditFunding) RollbackReserve(delta int) {

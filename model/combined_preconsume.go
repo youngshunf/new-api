@@ -103,7 +103,8 @@ func PreConsumeCombined(requestId string, userId int, amount int64, opts Combine
 			if err := lockForUpdate(tx).Where("id = ?", userId).First(&user).Error; err != nil {
 				return err
 			}
-			walletRemaining = int64(user.Quota)
+			// 结算可能把钱包扣成负数；欠额按 0 计，不得抵掉订阅的可用额度。
+			walletRemaining = max(int64(user.Quota), 0)
 		}
 
 		if subscriptionRemaining+walletRemaining < amount {
@@ -117,17 +118,7 @@ func PreConsumeCombined(requestId string, userId int, amount int64, opts Combine
 		subscriptionPart, walletPart := allocateAcrossPools(amount, subscriptionRemaining, walletRemaining, opts.PreferWallet)
 
 		if subscriptionPart > 0 {
-			if err := tx.Create(&SubscriptionPreConsumeRecord{
-				RequestId:          requestId,
-				UserId:             userId,
-				UserSubscriptionId: chosen.Id,
-				PreConsumed:        subscriptionPart,
-				Status:             subscriptionPreConsumeStatusConsumed,
-			}).Error; err != nil {
-				return err
-			}
-			chosen.AmountUsed += subscriptionPart
-			if err := tx.Save(chosen).Error; err != nil {
+			if err := chargeSubscriptionPartTx(tx, requestId, chosen, subscriptionPart); err != nil {
 				return err
 			}
 			result.SubscriptionId = chosen.Id
@@ -144,7 +135,7 @@ func PreConsumeCombined(requestId string, userId int, amount int64, opts Combine
 			}).Error; err != nil {
 				return err
 			}
-			if err := shiftWalletQuotaTx(tx, userId, -walletPart); err != nil {
+			if err := shiftWalletQuotaTx(tx, userId, -walletPart, false); err != nil {
 				return err
 			}
 			result.WalletPart = walletPart
@@ -158,6 +149,56 @@ func PreConsumeCombined(requestId string, userId int, amount int64, opts Combine
 		syncWalletQuotaCache(userId, -result.WalletPart)
 	}
 	return result, nil
+}
+
+// ChargeSubscriptionAtSettlement 在请求完成后，为预扣时没动过订阅池的请求首次扣订阅，
+// 最多扣到该订阅的剩余额度。没有可用订阅时返回零分配，差额由调用方另行处理。
+func ChargeSubscriptionAtSettlement(requestId string, userId int, amount int64) (*CombinedPreConsumeResult, error) {
+	if strings.TrimSpace(requestId) == "" {
+		return nil, errors.New("requestId is empty")
+	}
+	if userId <= 0 {
+		return nil, errors.New("invalid userId")
+	}
+	result := &CombinedPreConsumeResult{}
+	if amount <= 0 {
+		return result, nil
+	}
+	now := GetDBTimestamp()
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		chosen, remaining, err := pickUsableSubscriptionTx(tx, userId, amount, now)
+		if err != nil || chosen == nil {
+			return err
+		}
+		part := min(amount, remaining)
+		if err := chargeSubscriptionPartTx(tx, requestId, chosen, part); err != nil {
+			return err
+		}
+		result.SubscriptionId = chosen.Id
+		result.SubscriptionPart = part
+		result.AmountTotal = chosen.AmountTotal
+		result.AmountUsedAfter = chosen.AmountUsed
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// chargeSubscriptionPartTx 落订阅池的幂等账本并累加已用额度；调用方已持有该订阅的行锁。
+func chargeSubscriptionPartTx(tx *gorm.DB, requestId string, sub *UserSubscription, part int64) error {
+	if err := tx.Create(&SubscriptionPreConsumeRecord{
+		RequestId:          requestId,
+		UserId:             sub.UserId,
+		UserSubscriptionId: sub.Id,
+		PreConsumed:        part,
+		Status:             subscriptionPreConsumeStatusConsumed,
+	}).Error; err != nil {
+		return err
+	}
+	sub.AmountUsed += part
+	return tx.Save(sub).Error
 }
 
 // allocateAcrossPools 按优先级把 amount 拆到两个池上。
@@ -271,7 +312,8 @@ func AvailableCreditQuota(userId int) (subscriptionRemaining int64, walletRemain
 	if err := DB.Where("id = ?", userId).First(&user).Error; err != nil {
 		return 0, 0, err
 	}
-	walletRemaining = int64(user.Quota)
+	// 欠额按 0 计：这里返回的是可用额度，不是账面余额。
+	walletRemaining = max(int64(user.Quota), 0)
 
 	now := GetDBTimestamp()
 	var subs []UserSubscription

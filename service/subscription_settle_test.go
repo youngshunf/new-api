@@ -135,9 +135,9 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 		lastAppliedDelta  = planTotal - int64(requestsPerPlan-1)*int64(actualQuota) - int64(preConsume)
 	)
 
-	// 本 fork 走组合账本：订阅盖不住的结算差额转扣钱包，余额恰好够两份订阅各溢出一次。
-	const walletSpill = int(fullDelta - lastAppliedDelta)
-	seedUser(t, userID, 2*walletSpill)
+	// 两份套餐都不许动钱包：钱包有余额也不得被扣，盖不住的差额只记日志。
+	const walletQuota = 500
+	seedUser(t, userID, walletQuota)
 	seedToken(t, tokenID, userID, "sk-sub-overrun-switch", tokenInitialQuota)
 	subA := seedSubscriptionPlanAndInstance(t, userID, planTotal, 0, false, time.Hour)
 	subB := seedSubscriptionPlanAndInstance(t, userID, planTotal, 0, false, 2*time.Hour)
@@ -172,9 +172,9 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 			assert.Zero(t, info.FundingWalletPart)
 		} else {
 			assert.Equal(t, int64(preConsume)+lastAppliedDelta, info.FundingSubscriptionPart)
-			assert.Equal(t, int64(walletSpill), info.FundingWalletPart)
+			assert.Zero(t, info.FundingWalletPart)
 			require.NoError(t, info.Billing.Settle(actualQuota), "repeated settle must be idempotent")
-			assert.Equal(t, walletSpill, getUserQuota(t, userID))
+			assert.Equal(t, walletQuota, getUserQuota(t, userID))
 		}
 	}
 	assert.Equal(t, planTotal, getSubscriptionUsed(t, subA.Id))
@@ -186,13 +186,13 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 		require.Nil(t, apiErr, "request %d should succeed on sub B", requestsPerPlan+i+1)
 		assert.Equal(t, subB.Id, info.SubscriptionId)
 		if i == requestsPerPlan-1 {
-			assert.Equal(t, int64(walletSpill), info.FundingWalletPart)
+			assert.Zero(t, info.FundingWalletPart)
 		}
 	}
 	assert.Equal(t, planTotal, getSubscriptionUsed(t, subB.Id))
 
-	// Request 15 is rejected at pre-consume because both plans are full and the wallet is empty.
-	assert.Zero(t, getUserQuota(t, userID))
+	// Request 15 is rejected at pre-consume because both plans are full and wallet overflow is disabled.
+	assert.Equal(t, walletQuota, getUserQuota(t, userID))
 	_, apiErr := runRequest(2*requestsPerPlan + 1)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
@@ -295,4 +295,124 @@ func TestBillingSessionSettleSpillsConcurrentlyUsedSubscriptionToWallet(t *testi
 	assert.Equal(t, int64(20), first.FundingSubscriptionPart)
 	assert.Equal(t, int64(40), first.FundingWalletPart)
 	assert.Equal(t, 960, getUserQuota(t, userID))
+}
+
+// 结算时上游消耗已经发生：钱包不够就扣成负数，不再报错漏收；欠额期间新请求照常被拒。
+func TestBillingSessionSettleOverdrawsWallet(t *testing.T) {
+	setupSubscriptionSettleTables(t)
+
+	const userID, tokenID = 906, 906
+	seedUser(t, userID, 50)
+	seedToken(t, tokenID, userID, "sk-overdraw", 10_000)
+	c := newBillingTestContext(t)
+	newInfo := func(id string) *relaycommon.RelayInfo {
+		return &relaycommon.RelayInfo{
+			RequestId: id, UserId: userID, TokenId: tokenID, TokenKey: "sk-overdraw", OriginModelName: "test-model",
+			UserSetting: dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: common.GetPointer(false)},
+		}
+	}
+
+	info := newInfo("req-overdraw-1")
+	require.Nil(t, PreConsumeBilling(c, 10, info))
+	require.NoError(t, SettleBilling(c, info, 120))
+	assert.Equal(t, -70, getUserQuota(t, userID))
+	assert.Equal(t, int64(120), info.FundingWalletPart)
+	assert.Equal(t, 10_000-120, getTokenRemainQuota(t, tokenID))
+
+	apiErr := PreConsumeBilling(c, 1, newInfo("req-overdraw-2"))
+	require.NotNil(t, apiErr)
+	assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+	assert.Equal(t, -70, getUserQuota(t, userID))
+
+	// 欠额用户的退还也要到账，哪怕退完仍为负。
+	require.NoError(t, model.AdjustWalletPreConsume("req-overdraw-1", userID, -20))
+	assert.Equal(t, -50, getUserQuota(t, userID))
+	require.NoError(t, model.RefundWalletPreConsume("req-overdraw-1"))
+	assert.Equal(t, 50, getUserQuota(t, userID))
+}
+
+// 偏好不许动钱包时，结算只扣满订阅，预扣直接拒绝，两者都不碰钱包。
+func TestSubscriptionOnlyOverrunLeavesWalletAlone(t *testing.T) {
+	setupSubscriptionSettleTables(t)
+
+	const userID, tokenID = 907, 907
+	seedUser(t, userID, 1000)
+	seedToken(t, tokenID, userID, "sk-sub-only", 10_000)
+	sub := seedSubscriptionPlanAndInstance(t, userID, 100, 0, true, time.Hour)
+	c := newBillingTestContext(t)
+	info := &relaycommon.RelayInfo{
+		RequestId: "req-sub-only", UserId: userID, TokenId: tokenID, TokenKey: "sk-sub-only", OriginModelName: "test-model",
+		UserSetting: dto.UserSetting{BillingPreference: "subscription_only", QuotaWarningEnabled: common.GetPointer(false)},
+	}
+	require.Nil(t, PreConsumeBilling(c, 10, info))
+	require.Error(t, info.Billing.Reserve(150))
+	assert.Equal(t, int64(10), getSubscriptionUsed(t, sub.Id), "被拒的追加预扣不得留下半笔")
+
+	require.NoError(t, SettleBilling(c, info, 150))
+	assert.Equal(t, int64(100), getSubscriptionUsed(t, sub.Id))
+	assert.Equal(t, 1000, getUserQuota(t, userID))
+}
+
+// 异步任务补扣同样遵守主人的计费偏好。
+func TestTaskSettlementHonorsBillingPreference(t *testing.T) {
+	for _, tc := range []struct {
+		preference string
+		wantWallet int
+	}{{"subscription_only", 20}, {"subscription_first", -80}} {
+		t.Run(tc.preference, func(t *testing.T) {
+			setupSubscriptionSettleTables(t)
+			const userID = 908
+			seedUser(t, userID, 20)
+			setting, err := common.Marshal(dto.UserSetting{BillingPreference: tc.preference})
+			require.NoError(t, err)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", userID).Update("setting", string(setting)).Error)
+			sub := seedSubscriptionPlanAndInstance(t, userID, 100, 0, true, time.Hour)
+			reserved, err := model.PreConsumeCombined("req-task-pref", userID, 50, model.CombinedPreConsumeOptions{AllowSubscription: true})
+			require.NoError(t, err)
+			task := &model.Task{UserId: userID, PrivateData: model.TaskPrivateData{
+				RequestId: "req-task-pref", SubscriptionId: sub.Id, FundingSubscriptionPart: reserved.SubscriptionPart,
+			}}
+			require.NoError(t, taskAdjustFunding(task, 150))
+			assert.Equal(t, int64(100), getSubscriptionUsed(t, sub.Id))
+			assert.Equal(t, tc.wantWallet, getUserQuota(t, userID))
+		})
+	}
+}
+
+// 预扣时没动过订阅的请求（预估为 0，或先用钱包），结算时订阅还有额度就不该让钱包欠账。
+func TestSettlementUsesSubscriptionBeforeOverdrawing(t *testing.T) {
+	for _, tc := range []struct {
+		name, preference            string
+		wallet, preConsume, actual  int
+		wantWallet, wantWalletAfter int
+		wantSubscription            int64
+	}{
+		{"零预扣先扣订阅", "subscription_first", 0, 0, 60, 0, 0, 60},
+		{"零预扣超出订阅才欠账", "subscription_first", 20, 0, 150, -30, 20, 100},
+		{"先用钱包且钱包够", "wallet_first", 80, 10, 70, 10, 80, 0},
+		{"先用钱包不够转订阅", "wallet_first", 30, 10, 70, 20, 30, 60},
+		{"只用钱包不碰订阅", "wallet_only", 30, 10, 70, -40, 30, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSubscriptionSettleTables(t)
+			const userID, tokenID = 909, 909
+			seedUser(t, userID, tc.wallet)
+			seedToken(t, tokenID, userID, "sk-zero-pre", 10_000)
+			sub := seedSubscriptionPlanAndInstance(t, userID, 100, 0, true, time.Hour)
+			c := newBillingTestContext(t)
+			info := &relaycommon.RelayInfo{
+				RequestId: "req-zero-pre", UserId: userID, TokenId: tokenID, TokenKey: "sk-zero-pre", OriginModelName: "test-model",
+				UserSetting: dto.UserSetting{BillingPreference: tc.preference, QuotaWarningEnabled: common.GetPointer(false)},
+			}
+			require.Nil(t, PreConsumeBilling(c, tc.preConsume, info))
+			require.NoError(t, SettleBilling(c, info, tc.actual))
+			assert.Equal(t, tc.wantSubscription, getSubscriptionUsed(t, sub.Id))
+			assert.Equal(t, tc.wantWallet, getUserQuota(t, userID))
+			assert.Equal(t, int64(tc.actual), info.FundingSubscriptionPart+info.FundingWalletPart)
+
+			require.NoError(t, model.RefundCombinedPreConsume("req-zero-pre"))
+			assert.Zero(t, getSubscriptionUsed(t, sub.Id))
+			assert.Equal(t, tc.wantWalletAfter, getUserQuota(t, userID))
+		})
+	}
 }

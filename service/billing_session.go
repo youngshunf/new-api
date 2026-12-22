@@ -342,9 +342,9 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		return nil, types.NewError(fmt.Errorf("relayInfo is nil"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
-	options, apiErr := resolveFundingOptions(relayInfo)
-	if apiErr != nil {
-		return nil, apiErr
+	options, err := resolveFundingOptions(relayInfo.UserId, relayInfo.UserSetting.BillingPreference)
+	if err != nil {
+		return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 	}
 
 	if options.AllowWallet {
@@ -378,8 +378,8 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 }
 
 // resolveFundingOptions 把计费偏好翻译成允许动用的资金池组合。
-func resolveFundingOptions(relayInfo *relaycommon.RelayInfo) (model.CombinedPreConsumeOptions, *types.NewAPIError) {
-	switch common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference) {
+func resolveFundingOptions(userId int, preference string) (model.CombinedPreConsumeOptions, error) {
+	switch common.NormalizeBillingPreference(preference) {
 	case "subscription_only":
 		return model.CombinedPreConsumeOptions{AllowSubscription: true}, nil
 	case "wallet_only":
@@ -389,9 +389,9 @@ func resolveFundingOptions(relayInfo *relaycommon.RelayInfo) (model.CombinedPreC
 	default:
 		options := model.CombinedPreConsumeOptions{AllowSubscription: true, AllowWallet: true}
 		// 活跃订阅显式禁止钱包回落时，订阅池耗尽即拒绝，不得偷偷动钱包。
-		allowOverflow, err := model.UserActiveSubscriptionsAllowWalletOverflow(relayInfo.UserId)
+		allowOverflow, err := model.UserActiveSubscriptionsAllowWalletOverflow(userId)
 		if err != nil {
-			return options, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+			return options, err
 		}
 		if !allowOverflow {
 			options.AllowWallet = false

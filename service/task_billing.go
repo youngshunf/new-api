@@ -134,6 +134,18 @@ func taskFundingSession(task *model.Task) *CreditFunding {
 // taskAdjustFunding 调整任务的资金来源，delta > 0 表示补扣，delta < 0 表示退还。
 func taskAdjustFunding(task *model.Task, delta int) error {
 	if funding := taskFundingSession(task); funding != nil {
+		if delta > 0 {
+			// 补扣可能动到提交时没动过的池，先按主人的计费偏好确认；已经动过的池继续可用。
+			setting, err := model.GetUserSetting(task.UserId, false)
+			if err != nil {
+				return err
+			}
+			if funding.options, err = resolveFundingOptions(task.UserId, setting.BillingPreference); err != nil {
+				return err
+			}
+			funding.options.AllowSubscription = funding.options.AllowSubscription || funding.subscriptionPart > 0
+			funding.options.AllowWallet = funding.options.AllowWallet || funding.walletPart > 0
+		}
 		if err := funding.Settle(delta); err != nil {
 			return err
 		}

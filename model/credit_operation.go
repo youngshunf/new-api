@@ -521,7 +521,8 @@ func applyCreditOperationTx(tx *gorm.DB, n *normalizedCreditOperation, now int64
 }
 
 // adjustWalletQuotaTx 以行锁原子调整永久钱包余额。
-// delta > 0 为发放，delta < 0 为回收。余额永不为负，也永不溢出存储上限。
+// delta > 0 为发放，delta < 0 为回收。回收不得把余额扣成负数；发放给欠额钱包时先抵欠额，
+// 抵完仍为负也照常入账。余额永不溢出存储上限。
 func adjustWalletQuotaTx(tx *gorm.DB, userId int, delta int64) error {
 	var user User
 	if err := lockForUpdate(tx).Where("id = ?", userId).First(&user).Error; err != nil {
@@ -532,7 +533,7 @@ func adjustWalletQuotaTx(tx *gorm.DB, userId int, delta int64) error {
 	}
 	current := int64(user.Quota)
 	target, overflow := common.WalletQuotaTarget(current, delta)
-	if !overflow && target < 0 {
+	if !overflow && delta < 0 && target < 0 {
 		return terminalFailure(CreditFailureWalletInsufficient,
 			"wallet has %s credits, cannot revoke %s",
 			common.FormatQuotaAsCredits(current), common.FormatQuotaAsCredits(-delta))
@@ -592,7 +593,8 @@ func BuildCreditAccount(userId int) (*dto.CreditAccount, *CreditOperationError) 
 	}
 
 	walletQuota := int64(user.Quota)
-	totalQuota := walletQuota
+	// 钱包可能因结算为负：余额如实返回，总可用额度按 0 计，与预扣口径一致。
+	totalQuota := max(walletQuota, 0)
 	views := make([]dto.CreditSubscriptionView, 0, len(subs))
 	for _, sub := range subs {
 		used := sub.AmountUsed
