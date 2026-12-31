@@ -22,6 +22,8 @@ import (
 )
 
 type Adaptor struct {
+	// ocr marks a chat completion converted to the native Qwen-OCR endpoint.
+	ocr bool
 }
 
 const aliAnthropicMessagesModelsEnv = "ALI_ANTHROPIC_MESSAGES_MODELS"
@@ -119,7 +121,11 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		case constant.RelayModeCompletions:
 			fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/completions", info.ChannelBaseUrl)
 		default:
-			fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/chat/completions", info.ChannelBaseUrl)
+			if a.ocr {
+				fullRequestURL = fmt.Sprintf("%s/api/v1/services/aigc/multimodal-generation/generation", info.ChannelBaseUrl)
+			} else {
+				fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/chat/completions", info.ChannelBaseUrl)
+			}
 		}
 	}
 
@@ -166,6 +172,15 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	//if !info.IsStream {
 	//	request.EnableThinking = false
 	//}
+
+	if len(request.OcrOptions) > 0 && info.RelayMode == constant.RelayModeChatCompletions && info.RelayFormat == types.RelayFormatOpenAI {
+		aliReq, err := convertToOCRRequest(info, request)
+		if err != nil {
+			return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		a.ocr = true
+		return aliReq, nil
+	}
 
 	switch info.RelayMode {
 	default:
@@ -248,8 +263,12 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 				usage, err = adaptor.DoResponse(c, resp, info)
 			}
 		default:
-			adaptor := openai.Adaptor{}
-			usage, err = adaptor.DoResponse(c, resp, info)
+			if a.ocr {
+				err, usage = AliOCRHandler(c, resp, info)
+			} else {
+				adaptor := openai.Adaptor{}
+				usage, err = adaptor.DoResponse(c, resp, info)
+			}
 		}
 		return usage, err
 	}

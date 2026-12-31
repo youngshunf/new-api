@@ -487,3 +487,112 @@ func TestMultimodalEmbeddingResponse(t *testing.T) {
 		})
 	}
 }
+
+// ocr_options moves a chat completion to the native endpoint; the answer comes
+// back as a chat completion whose content is the recognition result.
+func TestOCRChatCompletion(t *testing.T) {
+	const (
+		base  = "https://dashscope.invalid"
+		image = `{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo=","max_pixels":8388608}}`
+	)
+	newInfo := func(stream bool) *relaycommon.RelayInfo {
+		return &relaycommon.RelayInfo{
+			RelayMode:   constant.RelayModeChatCompletions,
+			RelayFormat: types.RelayFormatOpenAI,
+			IsStream:    stream,
+			ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base, UpstreamModelName: "qwen3.5-ocr"},
+		}
+	}
+	convert := func(t *testing.T, a *Adaptor, info *relaycommon.RelayInfo, body string) (any, error) {
+		var request dto.GeneralOpenAIRequest
+		require.NoError(t, common.UnmarshalJsonStr(body, &request))
+		return a.ConvertOpenAIRequest(nil, info, &request)
+	}
+	body := func(options, content string) string {
+		return `{"model":"qwen3.5-ocr"` + options + `,"messages":[{"role":"user","content":[` + content + `]}]}`
+	}
+	const options = `,"ocr_options":{"task":"advanced_recognition"}`
+
+	a, info := &Adaptor{}, newInfo(false)
+	converted, err := convert(t, a, info, body(options+`,"max_tokens":6000`, image))
+	require.NoError(t, err)
+	wire, err := common.Marshal(converted)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model":"qwen3.5-ocr","input":{"messages":[{"role":"user","content":[`+
+		`{"image":"data:image/png;base64,iVBORw0KGgo=","max_pixels":8388608,"enable_rotate":false}]}]},`+
+		`"parameters":{"ocr_options":{"task":"advanced_recognition"},"max_tokens":6000}}`, string(wire))
+	url, err := a.GetRequestURL(info)
+	require.NoError(t, err)
+	assert.Equal(t, base+"/api/v1/services/aigc/multimodal-generation/generation", url)
+
+	// Without ocr_options the same model stays in compatible mode.
+	plain := &Adaptor{}
+	_, err = convert(t, plain, newInfo(false), body("", image))
+	require.NoError(t, err)
+	url, err = plain.GetRequestURL(newInfo(false))
+	require.NoError(t, err)
+	assert.Equal(t, base+"/compatible-mode/v1/chat/completions", url)
+
+	for name, rejected := range map[string]struct {
+		body   string
+		stream bool
+	}{
+		"unknown task":      {body: body(`,"ocr_options":{"task":"table_parsing"}`, image)},
+		"text part":         {body: body(options, image+`,{"type":"text","text":"read it"}`)},
+		"only text":         {body: body(options, `{"type":"text","text":"read it"}`)},
+		"two images":        {body: body(options, image+`,`+image)},
+		"fractional pixels": {body: body(options, `{"type":"image_url","image_url":{"url":"data:x","max_pixels":1.5}}`)},
+		"stream":            {body: body(options, image), stream: true},
+	} {
+		_, err := convert(t, &Adaptor{}, newInfo(rejected.stream), rejected.body)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr, name)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode, name)
+	}
+
+	respond := func(upstream string) (*httptest.ResponseRecorder, any, *types.NewAPIError) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
+		usage, apiErr := a.DoResponse(c, resp, info)
+		return w, usage, apiErr
+	}
+
+	w, usage, apiErr := respond(`{"output":{"choices":[{"finish_reason":"length","message":{"content":[{"ocr_result":` +
+		`{"words_info":[{"text":"午饭 35","rotate_rect":[398,153,134,27,90],"location":[1,2]}]}}]}}]},` +
+		`"usage":{"input_tokens":2100,"output_tokens":400,"image_tokens":2048},"request_id":"r1"}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, &dto.Usage{PromptTokens: 2100, CompletionTokens: 400, TotalTokens: 2500,
+		PromptTokensDetails: dto.InputTokenDetails{ImageTokens: 2048}}, usage)
+	var response dto.OpenAITextResponse
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+	require.Len(t, response.Choices, 1)
+	assert.Equal(t, "length", response.Choices[0].FinishReason)
+	assert.JSONEq(t, `{"words_info":[{"text":"午饭 35","rotate_rect":[398,153,134,27,90]}]}`, response.Choices[0].Message.StringContent())
+
+	// Negative upstream counts must never turn into a credit.
+	info.SetEstimatePromptTokens(7)
+	_, usage, apiErr = respond(`{"output":{"choices":[{"message":{"content":[{"ocr_result":{}}]}}]},"usage":{"input_tokens":-5,"output_tokens":-9}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, &dto.Usage{PromptTokens: 7, TotalTokens: 7}, usage)
+
+	// A truncated answer without a result is still reported and billed.
+	w, usage, apiErr = respond(`{"output":{"choices":[{"finish_reason":"length","message":{"content":[{"text":"half"}]}}]},"usage":{"input_tokens":10,"output_tokens":4096}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, 4106, usage.(*dto.Usage).TotalTokens)
+	response = dto.OpenAITextResponse{}
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, "length", response.Choices[0].FinishReason)
+	assert.Empty(t, response.Choices[0].Message.StringContent())
+
+	// No recognition result is a failure, not an image without text.
+	for _, upstream := range []string{
+		`{"output":{"choices":[{"message":{"content":[{"text":"sorry"}]}}]}}`,
+		`{"code":"InvalidParameter","message":"bad image","request_id":"r2"}`,
+	} {
+		w, _, apiErr = respond(upstream)
+		require.NotNil(t, apiErr, upstream)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode, upstream)
+		assert.Empty(t, w.Body.String(), upstream)
+	}
+}

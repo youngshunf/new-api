@@ -91,11 +91,13 @@ type GeneralOpenAIRequest struct {
 	Reasoning json.RawMessage `json:"reasoning,omitempty"`
 	// Ali Qwen Params
 	VlHighResolutionImages json.RawMessage `json:"vl_high_resolution_images,omitempty"`
-	EnableThinking         json.RawMessage `json:"enable_thinking,omitempty"`
-	ThinkingBudget         json.RawMessage `json:"thinking_budget,omitempty"`
-	ChatTemplateKwargs     json.RawMessage `json:"chat_template_kwargs,omitempty"`
-	EnableSearch           json.RawMessage `json:"enable_search,omitempty"`
-	SearchOptions          json.RawMessage `json:"search_options,omitempty"`
+	// OcrOptions selects a Qwen-OCR built-in task, e.g. {"task":"advanced_recognition"}.
+	OcrOptions         json.RawMessage `json:"ocr_options,omitempty"`
+	EnableThinking     json.RawMessage `json:"enable_thinking,omitempty"`
+	ThinkingBudget     json.RawMessage `json:"thinking_budget,omitempty"`
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	EnableSearch       json.RawMessage `json:"enable_search,omitempty"`
+	SearchOptions      json.RawMessage `json:"search_options,omitempty"`
 	// ollama Params
 	Think json.RawMessage `json:"think,omitempty"`
 	// baidu v2
